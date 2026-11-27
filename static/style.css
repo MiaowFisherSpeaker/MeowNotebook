@@ -562,7 +562,10 @@ body.iv-open { overflow: hidden; }
   border-radius: 12px; padding: 8px 8px 8px 14px; box-shadow: var(--shadow); }
 .cm-box:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-2)); }
 #cm-text { flex: 1; min-width: 0; border: 0; outline: 0; resize: none; background: transparent; color: var(--text);
-  font: inherit; font-size: 15px; line-height: 1.55; max-height: 40vh; padding: 3px 0; }
+  font: inherit; font-size: 15px; line-height: 1.55; max-height: 40vh; padding: 3px 0;
+  /* 打字不牵动整页排版:Safari / Mac 客户端(WebKit)没开 content-visibility,不加这句时长会话每敲一个字
+     都要把整页重排一遍(300 多轮时 150~700ms)。高度由 cmAutosize 写死在 style.height 上,min-height 兜底一行 */
+  contain: strict; min-height: calc(1.55em + 6px); }
 #cm-text:disabled { opacity: .55; }
 .cm-btns { display: flex; gap: 6px; flex: none; }
 .cm-btns button { padding: 5px 14px; border-radius: 8px; font-size: 14px; }
