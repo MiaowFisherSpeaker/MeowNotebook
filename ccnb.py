@@ -2756,6 +2756,77 @@ def prewarm(n=8, delay=1.5):
         time.sleep(0.05)  # 让出 GIL,别挡着同时到来的请求
 
 
+def group_records(op, a, root):
+    """群聊里 Claude 查记录:会话、收藏、整理版、总结。root = 只看这个项目目录的(None = 不限)。返回文字。"""
+    def ok(cwd):
+        return groups.in_scope(cwd, root)
+    kind, start = a.get("kind"), a.get("start") or 0
+
+    def sessions():
+        for p in all_session_files():
+            try:
+                s = None if successor(p) else session_summary(p)
+            except OSError:
+                continue
+            if s and s["questions"] and ok(s["cwd"]):
+                yield p, s
+    stars = [x for x in load_stars() if ok(x.get("cwd"))]
+    if op == "search_records":
+        q = str(a.get("query") or "")[:200]
+        words = [w for w in q.lower().split() if w]
+        if not words:
+            return "没有给搜索词"
+        out = [f"- [sessions {r['id']}] {r['title']} {r['cwd']}\n" + "\n".join(
+            f"    第 {h['n']} 轮 {h['where']}:{re.sub('<[^>]+>', '', h['snip'])}" for h in r["hits"])
+            for r in search(q, "all", per_session=3, max_sessions=10 ** 6)["results"] if ok(r["cwd"])][:15]
+        out += [f"- [stars {x['sid']}|{x['ts']}] {x['title']}:{x['q'][:100]}" for x in stars
+                if all(w in (x["q"] + x["a"]).lower() for w in words)][:8]
+        return "\n".join(out) or "会话和收藏里没搜到"
+    if op == "list_records":
+        if kind == "stars":
+            rows = [f"- {x['sid']}|{x['ts']} {x['title']}:{x['q'][:100]}" for x in stars]
+        elif kind == "summaries":
+            if root is not None:
+                return "总结会跨项目,只有群设置里选了「所有项目」才能看"
+            rows = [f"- {x['id']} {x['from']}~{x['to']} {x['topic']}" for x in list_summaries() if x["status"] == "done"]
+        else:
+            rows = [f"- {s['id']} {s['title']} {s['cwd']} {s['questions']} 问 更新于 {time.strftime('%Y-%m-%d', time.localtime(s['mtime']))}"
+                    for p, s in sessions() if kind == "sessions" or s["noted"]]
+        return "\n".join(rows[start:start + 60]) + (f"\n…(共 {len(rows)} 条,用 start={start + 60} 接着看)" if len(rows) > start + 60 else "") or "没有"
+    rid = str(a.get("id") or "")
+    if kind == "stars":
+        x = next((x for x in stars if f"{x['sid']}|{x['ts']}" == rid), None)
+        if not x:
+            raise ValueError("没有这条收藏,或不在能看的范围里")
+        return groups._page(f"{x['title']}({x['cwd']})\n问:{x['q']}\n\n答:{x['a']}", start)
+    if kind == "summaries":
+        x = read_summary(rid) if root is None and re.fullmatch(r"[\w-]{1,64}", rid) else None
+        if not x:
+            raise ValueError("没有这份总结,或不在能看的范围里")
+        return groups._page(f"{x['topic']}\n{x['body']}", start)
+    p = next((p for p, s in sessions() if s["id"] == rid), None)
+    if not p:
+        raise ValueError("没有这个会话,或不在能看的范围里")
+    if kind == "notes":
+        note = find_note(p)
+        if not note:
+            raise ValueError("这个会话没有整理版")
+        return groups._page(note["body"], start)
+    meta, turns = cached_parse(p)
+    out, size = [f"{meta['title']}({meta['cwd']})"], 0
+    for t in turns:
+        if t["kind"] not in ("question", "summary") or t["n"] < start:
+            continue
+        s = f"\n## 第 {t['n']} 轮\n问:{t['q'][:4000]}" + "".join(f"\n追问:{x['q'][:1500]}" for x in t.get("follows", ())) + \
+            f"\n答:{(t['texts'] or ['(没有回答)'])[-1][:8000]}"
+        if size and size + len(s) > groups.REC_PAGE:
+            out.append(f"\n…(没完,用 start={t['n']} 接着读)")
+            break
+        out.append(s)
+        size += len(s)
+    return "".join(out)
+
+
 def project_cwds():
     """有过会话的目录(群聊选项目用)。"""
     out = set()
@@ -2779,7 +2850,8 @@ def cmd_serve(_):
     VERSION_INFO.update(updater.current())
     updater.on_change(lambda st: _publish({"update": st}))
     threading.Thread(target=updater.loop, daemon=True).start()
-    groups.start(publish=_publish, projects=project_cwds, qq_send=qqbot.deliver, qq_text=qqbot.send_text)
+    groups.start(publish=_publish, projects=project_cwds, qq_send=qqbot.deliver, qq_text=qqbot.send_text,
+                 prefs=cli_prefs, records=group_records)
     qqbot.start(owner=qq_owner, link=lambda sid: url(sid), group=groups)  # 有 data/qqbot.json 才会连 QQ
     print(f"MeowNotebook: {url()}  (读取 {PROJECTS})", flush=True)
     srv.serve_forever()

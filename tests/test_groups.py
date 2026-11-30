@@ -22,9 +22,18 @@ full = prompt + (a[a.index("--system-prompt") + 1] if "--system-prompt" in a els
 d = os.environ["FAKE_DIR"]
 open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps({"cli": cli, "args": a, "prompt": full}) + "\n")
 plan = json.load(open(os.path.join(d, "plan.json")))
+if cli == "claude" and plan.get("rec") and "CCNB_REC" in os.environ:
+    open(os.path.join(d, "rec.txt"), "w").write(os.environ["CCNB_REC"])
+    open(os.path.join(d, "mcp.json"), "w").write(open(a[a.index("--mcp-config") + 1]).read())
 if plan.get("sleep"): time.sleep(plan["sleep"])
 if cli in plan.get("fail", []): sys.stderr.write("boom"); sys.exit(1)
-if '"report"' in full and "替群聊" in full: out = {"report": plan.get("report", "汇报正文")}
+if "主导这次攻坚" in full and "决定下一步" in full and "lead" in plan:
+    n = sum("主导这次攻坚" in json.loads(x)["prompt"] and ("看看群主最近说的话" in json.loads(x)["prompt"] or "这是第一步" in json.loads(x)["prompt"]) for x in open(os.path.join(d, "calls.jsonl")))
+    out = dict({"content": "判断", "next": "assign", "assignments": [], "questions": [], "tasks": [], "remember": []}, **plan["lead"][min(n, len(plan["lead"])) - 1])
+elif "这一步你是审稿人" in full: out = {"problems": plan.get("problems", [])}
+elif "最终交付报告" in full: out = {"title": "标题", "report": plan["long"] + (" 改过" if "审稿意见" in full else "")}
+elif "你的活:" in full: out = {"content": cli + " 的方案 " + plan.get("work", ""), "tasks": [], "remember": []}
+elif '"report"' in full and "替群聊" in full: out = {"report": plan.get("report", "汇报正文")}
 elif "传话员" in full: out = plan["route"]
 elif "起草" in full: out = plan["draft"]
 else: out = dict({"action": "pass", "messages": [], "reply_to": 0, "remember": [], "tasks": []}, **plan.get(cli, {}))
@@ -264,6 +273,236 @@ class T(unittest.TestCase):
                 for v in x:
                     walk(v)
         walk([G.TURN_SCHEMA, G.REPORT_SCHEMA, G.DRAFT_SCHEMA, G.ROUTE_SCHEMA])
+
+    def test_end(self):
+        plan(claude=SAY, sleep=3)
+        g = self.mk(clis=("claude", "agy"), tasks=[{"title": "留着的任务"}])
+        g.user_says("旧话题 OLD-TOPIC", qq={"openid": "o", "id": "m", "ts": time.time()})
+        time.sleep(0.6)
+        t = time.time()
+        g.end()
+        self.assertLess(time.time() - t, 1)
+        time.sleep(0.4)
+        self.assertFalse(g.running or G._procs.get(g.id) or g.qq)
+        self.assertEqual(self.ai(g), [])
+        self.assertTrue(g.view()["ended"])
+        self.assertEqual(g.d["tasks"][0]["title"], "留着的任务")
+        (TMP / "calls.jsonl").unlink(missing_ok=True)
+        plan(claude=SAY)
+        g.user_says("新话题")
+        wait(g)
+        self.assertTrue(calls())
+        self.assertFalse([c for c in calls() if "OLD-TOPIC" in c["prompt"]])  # 封存的不再给成员看
+        G._groups.clear()
+        G._loaded = False
+        self.assertNotIn("OLD-TOPIC", G.build_turn(G.person(self.p["claude"]), G.group(g.id), "read"))  # 重启后也一样
+
+    def test_end_with_report(self):
+        plan(claude=SAY, report="终止汇报")
+        g = self.mk(clis=("claude", "agy"), cap=1)
+        g.user_says("聊 TOPIC-X")
+        wait(g)
+        g.end(report=True)
+        for _ in range(100):
+            if g.msgs[-1].get("kind") == "report":
+                break
+            time.sleep(0.05)
+        self.assertEqual(g.msgs[-1]["text"], "终止汇报")
+        self.assertIn("TOPIC-X", calls()[-1]["prompt"])
+        self.assertEqual(g.recent(9), [])
+
+    def test_end_cancels_report(self):
+        plan(claude=SAY)
+        g = self.mk(clis=("claude", "agy"), cap=1)
+        g.user_says("hi")
+        wait(g)
+        plan(report="不该出现", sleep=2)
+        import threading
+        errs = []
+
+        def job():
+            try:
+                G.make_report(g)
+            except ValueError as e:
+                errs.append(str(e))
+        th = threading.Thread(target=job)
+        th.start()
+        time.sleep(0.5)
+        g.end()
+        th.join(5)
+        self.assertEqual(errs, ["被终止了"])
+        self.assertFalse([m for m in g.msgs if m.get("kind") == "report"])
+
+    def test_models(self):
+        old = G._prefs
+        try:
+            G._prefs = lambda: {"model": {"claude": "claude-opus-5-5"}, "effort": {"claude": "medium"}}
+            self.assertEqual(G.resolve("claude", "", ""), ("claude-opus-5-5", "medium"))  # auto 跟着命令行的设定
+            self.assertEqual(G.resolve("claude", "", "high"), ("claude-opus-5-5", "high"))
+            self.assertEqual(G.resolve("claude", "claude-sonnet-5-5", ""), ("claude-sonnet-5-5", ""))  # 换了型号不硬套 auto 的强度
+            self.assertEqual(G.resolve("agy", "", ""), ("", ""))
+            g = self.mk()
+            p = G.save_person({"name": "强者", "cli": "claude", "model": "claude-fable-5-2", "effort": "max"})
+            G.update_group(g, {"members": [p["id"], self.p["claude"], self.p["agy"]]})
+            g.user_says("hi")
+            wait(g)
+            c = [x["args"] for x in calls() if x["cli"] == "claude"]
+            self.assertTrue(any(a[a.index("--model") + 1] == "claude-fable-5-2" and a[a.index("--effort") + 1] == "max" for a in c))
+            self.assertTrue(any(a[a.index("--model") + 1] == "claude-opus-5-5" and a[a.index("--effort") + 1] == "medium" for a in c))
+            self.assertTrue(all("--model" not in x["args"] for x in calls() if x["cli"] == "agy"))
+            with self.assertRaises(ValueError):
+                G.save_person({"id": p["id"], "effort": "ludicrous"})
+            G._agy_models.update(ts=time.time(), list=[{"id": "gemini-4-neon-high", "label": "N"}, {"id": "gemini-x", "label": "X"}])
+            self.assertEqual(G.efforts("agy", "gemini-4-neon-high"), [])
+            self.assertTrue(G.efforts("agy", "gemini-x"))
+        finally:
+            G._prefs = old
+            G._agy_models.update(ts=0, list=[])
+
+    def test_toml(self):
+        f = TMP / "c.toml"
+        f.write_text('model = "a"\n[profiles.x]\nmodel = "b"\nmodel_reasoning_effort = "low"\n')
+        self.assertEqual((G._toml_top(f, "model"), G._toml_top(f, "model_reasoning_effort")), ("a", ""))
+
+    def test_records(self):
+        seen = []
+
+        def fake(op, a, root):
+            seen.append((op, root))
+            return "正文 sk-abcdefghijklmnopqrstuv 和 password: hunter22 完"
+        old, G._records = G._records, fake
+        try:
+            plan(rec=True, sleep=1)
+            g = self.mk("记录群")
+            g.user_says("hi @Claude")
+            time.sleep(0.6)
+            tok = (TMP / "rec.txt").read_text().split(":")[1]
+            self.assertIn(tok, (TMP / "mcp.json").read_text())
+
+            def ask(op, **a):
+                return G.http_post("/api/groups/rec", {"token": tok, "op": op, "args": a})
+            self.assertFalse(ask("tainted")["tainted"])
+            r = ask("read_record", kind="sessions", id="x")["text"]
+            self.assertNotIn("hunter22", r)
+            self.assertNotIn("sk-abc", r)
+            self.assertTrue(ask("tainted")["tainted"])  # 读过就锁网页
+            self.assertEqual(seen[-1][1], str(PROJ))  # 默认只看本项目
+            other = TMP / "proj3"
+            other.mkdir(exist_ok=True)
+            o = self.mk("别的项目的群", cwd=other)
+            self.assertNotIn(o.id, ask("list_records", kind="groups")["text"])
+            with self.assertRaises(ValueError):
+                ask("read_record", kind="groups", id=o.id)
+            G.update_group(g, {"records": "all"})
+            self.assertIn(o.id, ask("list_records", kind="groups")["text"])
+            G.update_group(g, {"records": "off"})
+            with self.assertRaises(ValueError):
+                ask("list_records", kind="sessions")
+            with self.assertRaises(ValueError):
+                G.http_post("/api/groups/rec", {"token": "bad", "op": "list_records"})
+            wait(g)
+            with self.assertRaises(ValueError):  # 发完言令牌作废
+                ask("tainted")
+            for c in calls():
+                self.assertEqual("--mcp-config" in c["args"], c["cli"] == "claude" and "list_records" in c["prompt"])
+            self.assertFalse(any("list_records" in c["prompt"] for c in calls() if c["cli"] != "claude"))
+        finally:
+            G._records = old
+        self.assertTrue(G.in_scope("/a/b/c", "/a/b"))
+        self.assertFalse(G.in_scope("/a/bc", "/a/b"))
+
+    def test_ack(self):
+        for t in ("收到,口径已对齐。", "@Claude 明白,报告里不会写。", "好的", "@Codex 提醒得对,学术用词不能太满。"):
+            self.assertTrue(G.is_ack(t), t)
+        for t in ("同意,但第二点有问题", "收到,另外补充一条", "明白,见 https://a.com", "好的方案要看数据?", "我反对"):
+            self.assertFalse(G.is_ack(t), t)
+        plan(claude={"action": "say", "messages": ["收到,已对齐。"]})
+        g = self.mk(clis=("claude",))
+        g.user_says("hi")
+        wait(g)
+        self.assertEqual(self.ai(g), [])
+
+    def deep(self, **kw):
+        return self.mk(mode="deep", reporter=self.p["agy"], **kw)
+
+    def test_deep_flow(self):
+        A = [{"to": n, "title": "方案" + n, "brief": "写", "need_sources": True} for n in ("Codex", "@gemini", "Claude", "不存在")]
+        plan(lead=[{"content": "交底", "assignments": A, "questions": ["问一"]}, {"assignments": A}, {"assignments": A[:1]},
+                   {"next": "deliver", "content": "提纲OUTLINE"}], long="长报告 https://x.com/a", problems=["夸大"], work="UNIQ")
+        g = self.deep(cap=20)
+        g.user_says("目标")
+        wait(g)
+        self.assertEqual(g.view()["deep"], "await")  # 先给群主过目
+        self.assertEqual(len(calls()), 1)
+        self.assertIn("问一", self.ai(g)[0]["text"])
+        g.user_says("可以,开工")
+        wait(g, 30)
+        w = [c for c in calls() if "你的活:" in c["prompt"]]
+        self.assertEqual(len(w), 4)
+        for c in w[:3]:
+            self.assertNotIn("UNIQ", c["prompt"])  # 同一批互相看不见
+        self.assertIn("UNIQ", w[3]["prompt"])  # 下一批看得到
+        rep = g.msgs[-2]
+        self.assertEqual((rep["kind"], rep["from"]), ("report", self.p["agy"]))
+        self.assertIn("改过", rep["text"])  # 审稿后改了一版
+        self.assertIn("没有成员打开过", rep["text"])
+        self.assertIn("夸大", Path(rep["file"]).read_text())
+        self.assertIn("OUTLINE", next(c for c in calls() if "最终交付报告" in c["prompt"])["prompt"])
+        self.assertIn("报告交付了", g.msgs[-1]["text"])
+        self.assertTrue(all(m["meta"]["nosrc"] for m in g.msgs if m.get("title", "").startswith("方案")))
+
+    def test_deep_no_idle_wait(self):
+        """没人干活之前不许停下来等群主;干过活以后可以等。"""
+        A = [{"to": "Codex", "title": "t", "brief": "写", "need_sources": False}]
+        plan(lead=[{}, {"next": "wait", "questions": ["q"]}, {"assignments": A}, {"next": "wait", "questions": ["拍板吧"]}], long="x")
+        g = self.deep(cap=20, gate=False)
+        g.user_says("目标")
+        wait(g)
+        self.assertTrue([c for c in calls() if "想停下来等群主" in c["prompt"]])
+        self.assertTrue([m for m in g.msgs if m.get("title") == "t"])
+        self.assertIn("等你拍板", g.msgs[-1]["text"])
+
+    def test_deep_cap_still_delivers(self):
+        A = [{"to": n, "title": "t", "brief": "写", "need_sources": False} for n in ("Codex", "Gemini", "Claude")]
+        plan(lead=[{"assignments": A}], long="交付")
+        g = self.deep(cap=7, gate=False)
+        g.user_says("目标")
+        wait(g, 30)
+        self.assertEqual(g.msgs[-2]["kind"], "report")
+        self.assertLessEqual(g.ai_count, 9)
+
+    def test_deep_pause_and_end(self):
+        A = [{"to": n, "title": "t", "brief": "写", "need_sources": False} for n in ("Codex", "Gemini")]
+        plan(lead=[{"assignments": A}], long="x")
+        g = self.deep(cap=20)
+        g.user_says("目标")
+        wait(g)
+        plan(lead=[{"assignments": A}], long="x", sleep=3)
+        g.start()
+        time.sleep(0.6)
+        g.end()
+        time.sleep(0.5)
+        self.assertFalse(g.running or g.working or G._procs.get(g.id))
+        self.assertEqual(g.view()["deep"], "new")
+        n = len(g.msgs)
+        time.sleep(1)
+        self.assertEqual(len(g.msgs), n)
+
+    def test_deep_failures(self):
+        plan(lead=[{}], long="x", fail=["claude"])
+        g = self.deep(cap=20)
+        g.user_says("目标")
+        wait(g)
+        self.assertIn("没能接着主导", g.msgs[-1]["text"])
+        A = [{"to": n, "title": "t", "brief": "写", "need_sources": False} for n in ("Codex", "Gemini")]
+        plan(lead=[{}, {"assignments": A}, {"next": "deliver"}], long="代写的", fail=["agy"])
+        (TMP / "calls.jsonl").unlink()
+        g = self.deep(cap=20, gate=False)
+        g.user_says("目标")
+        wait(g, 30)
+        self.assertTrue([m for m in g.msgs if "没交上来" in m["text"]])
+        rep = next(m for m in g.msgs if m.get("kind") == "report")
+        self.assertIn("由 Claude 代写", rep["text"])
 
     def test_old_group(self):
         """上一版建的群(没有新字段)照常能用。"""
