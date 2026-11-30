@@ -41,7 +41,7 @@
     <a class="rb" id="star-link" href="#/stars" title="收藏"><svg class="i"><use href="#i-star"/></svg><span id="star-count" class="rcnt"></span></a>
     <a class="rb" id="sum-link" href="#/summary" title="总结"><svg class="i"><use href="#i-spark"/></svg></a>
     <span class="sp"></span>
-    <button class="rb" id="conn-btn" hidden><svg class="i"><use href="#i-plug"/></svg><span class="cdot"></span></button>
+    <button class="rb" id="conn-btn" hidden><svg class="i"><use href="#i-plug"/></svg><span class="cdot"></span><span class="cnum"></span></button>
     <span id="qq-status" class="rb" hidden></span>
     <button class="rb" id="eco"><svg class="i"><use href="#i-leaf"/></svg></button>
     <button class="rb" id="settings-btn" title="设置 · 版本与更新"><svg class="i"><use href="#i-gear"/></svg><span id="upd-dot" hidden></span></button>
@@ -58,7 +58,7 @@
     <header id="head" class="head">
       <button class="show-side" title="展开侧栏">☰</button>
       <div class="titles">
-        <h1 id="title"></h1>
+        <div class="trow"><h1 id="title"></h1><span id="brief" class="sub"></span></div>
         <div id="sub" class="sub"></div>
       </div>
       <div class="actions" id="f-actions">
@@ -70,6 +70,7 @@
         <button data-copy="notes" title="复制整理命令,粘贴到任意 cc 会话执行">复制 /qa-notes 命令</button>
         <button id="send-note" hidden>发送到 QQ</button>
       </div>
+      <button id="head-toggle" aria-controls="sub s-actions tabs"><span class="chev">▾</span></button>
     </header>
     <nav id="tabs">
       <button data-tab="note">整理版</button>
@@ -149,6 +150,8 @@
 <div id="drop" hidden><div id="drop-hint"></div><div id="drop-ghost"></div></div>
 <div id="zmenu" hidden></div>
 <div id="conn-pop" hidden></div>
+<button id="ball" hidden aria-label="延迟和额度"><span class="bars"></span><span class="ms">–</span></button>
+<div id="ball-pop" hidden></div>
 <div id="settings" hidden>
   <div class="dlg" role="dialog" aria-labelledby="set-title">
     <header><h2 id="set-title">设置</h2><button id="set-close" class="x" title="关闭">✕</button></header>
@@ -156,6 +159,7 @@
       <h3>外观</h3>
       <div class="row"><span>主题</span><div class="seg" id="set-theme"><button data-v="auto">跟随系统</button><button data-v="light">浅色</button><button data-v="dark">深色</button></div></div>
       <div class="row"><span>节能模式<small>光标不闪、后台断开终端数据流、降低刷新频率</small></span><label class="sw"><input type="checkbox" id="set-eco"><i></i></label></div>
+      <div class="row"><span>悬浮球<small>显示到服务器的延迟和三个 agent 的额度,可以拖到任意位置</small></span><label class="sw"><input type="checkbox" id="set-ball"><i></i></label></div>
     </section>
     <section>
       <h3>布局</h3>

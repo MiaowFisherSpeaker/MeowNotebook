@@ -155,7 +155,11 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
 - **端口转发**:每个连接有一张转发表,默认一条 `本机 8765 → 服务器 127.0.0.1:8765`(网页)。
   可以再加别的(比如 Jupyter 8888、TensorBoard 6006),表下面实时显示等价的 `ssh -N -L … user@host` 命令。
   连上后登录界面顶部列出每条转发的状态(转发中 / 本机端口被占用)和连接数;网页左下角的 🔌 按钮也能看到。
-  本机端口被占用时直接报错,不会悄悄换端口。
+  转发表里的本机端口被占用时直接报错,不会悄悄换端口。
+- **自动转发**(和 VS Code 一样,默认开,登录界面可关):网页终端里、或由 cc 启动的程序(hexo、`http.server`、Jupyter…)一开端口,
+  客户端几秒内就转发到本机,程序关了就撤掉;网页左下角 🔌 列出它们,可直接打开。
+  点网页里的 `http://localhost:端口` 链接时,没转发的也会先转发再用系统浏览器打开。
+  本机优先用同一个端口号,被占用时换一个(链接会跟着换)。只监听 127.0.0.1。自动发现端口需要服务器是 Linux。
 - **从 VS Code 导入**:"从 VS Code / SSH 配置导入"读取 `~/.ssh/config`(VS Code 的 Remote - SSH 用的就是它),
   以及 VS Code / Cursor 设置里 `remote.SSH.configFile` 指定的文件:HostName、User、Port、IdentityFile、LocalForward 都会带过来。
   用了跳板机(ProxyJump)的主机暂不支持,会标出来。
@@ -349,6 +353,7 @@ python3 ccnb.py qq probe           # QQ 机器人排查
 | `ccnb.py` | 会话解析、网站服务、命令行(只用 Python 标准库) |
 | `term.py` | tmux 会话管理、网页终端的 WebSocket 桥接 |
 | `qqbot.py` | QQ 机器人(可选) |
+| `quota.py` | 悬浮球里三个 agent 的额度(用它们自己的命令查,不耗 token) |
 | `hook.py` | 挂在 `cc` 启动的进程上的 hook,记录终端当前所在会话 |
 | `updater.py` | 版本号与网站自身的更新(检查、快进、重启) |
 | `app/` | 桌面客户端(Tauri):`ui/` 登录界面,`src-tauri/src/tunnel.rs` SSH 端口转发 |

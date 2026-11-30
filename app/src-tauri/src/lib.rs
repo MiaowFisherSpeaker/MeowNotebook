@@ -6,6 +6,7 @@ mod tunnel;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -66,11 +67,13 @@ pub struct Config {
     pub auto_connect: bool,
     /// 应用自动更新:默认关,发现新版本时询问
     pub auto_update: bool,
+    /// 服务器终端里的程序开了端口就自动转发到本机;点 localhost 链接时也临时转发
+    pub auto_forward: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { profiles: vec![], last: None, auto_connect: true, auto_update: false }
+        Self { profiles: vec![], last: None, auto_connect: true, auto_update: false, auto_forward: true }
     }
 }
 
@@ -155,6 +158,7 @@ struct StateView {
     last: Option<String>,
     auto_connect: bool,
     auto_update: bool,
+    auto_forward: bool,
     version: String,
     channel: &'static str,
     has_secret: Vec<String>,
@@ -181,6 +185,7 @@ async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Result<StateView,
         last: c.last,
         auto_connect: c.auto_connect,
         auto_update: c.auto_update,
+        auto_forward: c.auto_forward,
         version: app.package_info().version.to_string(),
         channel: channel(&app),
         has_secret,
@@ -239,8 +244,17 @@ fn delete_profile(app: AppHandle, st: State<'_, AppState>, id: String) -> Result
 }
 
 #[tauri::command]
-fn set_options(app: AppHandle, st: State<'_, AppState>, auto_connect: Option<bool>, auto_update: Option<bool>) -> Result<(), String> {
+fn set_options(
+    app: AppHandle,
+    st: State<'_, AppState>,
+    auto_connect: Option<bool>,
+    auto_update: Option<bool>,
+    auto_forward: Option<bool>,
+) -> Result<(), String> {
     let mut c = st.config.lock().unwrap();
+    if let Some(v) = auto_forward {
+        c.auto_forward = v;
+    }
     if let Some(v) = auto_connect {
         c.auto_connect = v;
     }
@@ -361,7 +375,9 @@ async fn connect(
     let url = format!("http://localhost:{}/?{}", p.forwards[0].local, web_query(&app, &name, &p.forwards));
     let web = p.forwards[0].clone();
     set_site(&url);
+    let conn = CONN.fetch_add(1, Ordering::SeqCst) + 1;
     *st.active.lock().await = Some(Active { id, name, url: url.clone(), tunnel: Some(t) });
+    tauri::async_runtime::spawn(auto_forward(app.clone(), conn, web.local));
     // 隧道通了,再确认服务器上的网站在运行;没运行时连接保留(其他转发照常可用),告诉用户原因
     if !probe_http("127.0.0.1", web.local).await {
         return Err(err(
@@ -370,6 +386,97 @@ async fn connect(
         ));
     }
     Ok(url)
+}
+
+/// 第几次连接:重连后,上一次的自动转发循环据此退出
+static CONN: AtomicU64 = AtomicU64::new(0);
+
+/// 每隔几秒问网站:终端里的程序开了哪些端口,据此增减自动转发,并把结果告诉网页(网页拿不到原生接口,只收这一份列表)
+async fn auto_forward(app: AppHandle, conn: u64, web: u16) {
+    let st = app.state::<AppState>();
+    loop {
+        let on = st.config.lock().unwrap().auto_forward;
+        // 取不到(断线、旧版网站没有这个接口)就保持现状,不当成"都关了"
+        let ports = if on { fetch_ports(web).await } else { Some(vec![]) };
+        {
+            let mut g = st.active.lock().await;
+            if CONN.load(Ordering::SeqCst) != conn {
+                return;
+            }
+            let Some(t) = g.as_mut().and_then(|a| a.tunnel.as_mut()) else { return };
+            if let Some(p) = ports {
+                t.sync_auto(&p).await;
+                let list: Vec<_> = t.status().into_iter().filter(|f| f.auto).collect();
+                drop(g);
+                push_ports(&app, &list);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    }
+}
+
+fn push_ports(app: &AppHandle, list: &[tunnel::ForwardStatus]) {
+    let items: Vec<_> = list.iter().map(|f| serde_json::json!({ "local": f.local, "remote": f.remote, "name": f.name })).collect();
+    if let Some(w) = app.get_webview_window("main") {
+        if w.url().is_ok_and(|u| !is_app_page(&u)) {
+            let _ = w.eval(format!("window.ccnbPorts && window.ccnbPorts({})", serde_json::Value::from(items)));
+        }
+    }
+}
+
+async fn fetch_ports(web: u16) -> Option<Vec<tunnel::RemotePort>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Deserialize)]
+    struct Reply {
+        ports: Vec<tunnel::RemotePort>,
+    }
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", web)).await.ok()?;
+        s.write_all(b"GET /api/ports HTTP/1.0\r\nHost: localhost\r\n\r\n").await.ok()?;
+        let mut buf = vec![];
+        s.take(256 * 1024).read_to_end(&mut buf).await.ok()?;
+        let at = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        serde_json::from_slice::<Reply>(&buf[at + 4..]).ok().map(|r| r.ports)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), fut).await.ok().flatten()
+}
+
+/// 在系统浏览器里打开网页上的链接。localhost 的链接指的是服务器上的端口:没转发的先转发,本机端口号不同就换成实际的
+async fn open_link(app: AppHandle, url: Url) {
+    let url = forwarded(&app, url.clone()).await.unwrap_or(url);
+    let _ = app.opener().open_url(url.as_str(), None::<&str>);
+}
+
+async fn forwarded(app: &AppHandle, mut url: Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || !matches!(url.host_str()?, "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]") {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let st = app.state::<AppState>();
+    let on = st.config.lock().unwrap().auto_forward;
+    let (known, prober, conn) = {
+        let g = st.active.lock().await;
+        let t = g.as_ref()?.tunnel.as_ref()?;
+        (t.local_for(port), t.prober(), CONN.load(Ordering::SeqCst))
+    };
+    let local = match known {
+        Some(p) => p,
+        None if !on => return None,
+        None => {
+            let host = prober.loopback(port).await?; // 服务器上没人听:原样打开
+            let mut g = st.active.lock().await;
+            if CONN.load(Ordering::SeqCst) != conn {
+                return None;
+            }
+            let t = g.as_mut()?.tunnel.as_mut()?;
+            let p = tunnel::RemotePort { port, host, name: "点开的链接".into() };
+            let added = t.add_auto(&p, true).await;
+            added?
+        }
+    };
+    url.set_host(Some("localhost")).ok()?;
+    url.set_port(Some(local)).ok()?;
+    Some(url)
 }
 
 /// 网站有没有在响应:发一个最简单的 HTTP 请求,看有没有回 "HTTP/"
@@ -572,7 +679,7 @@ pub fn run() {
             WebviewWindowBuilder::from_config(&handle, &conf)?
                 // 新标签页 / 外部链接 → 系统浏览器(转发监听在本机,系统浏览器也能打开 localhost 的网址)
                 .on_new_window(move |url, _| {
-                    let _ = opener.opener().open_url(url.as_str(), None::<&str>);
+                    tauri::async_runtime::spawn(open_link(opener.clone(), url));
                     NewWindowResponse::Deny
                 })
                 // 兜底:网页里任何想把窗口带离网站的跳转(链接、脚本改地址)都改到系统浏览器打开,窗口留在原处
@@ -581,7 +688,7 @@ pub fn run() {
                         return true;
                     }
                     if matches!(url.scheme(), "http" | "https" | "mailto") {
-                        let _ = nav_opener.opener().open_url(url.as_str(), None::<&str>);
+                        tauri::async_runtime::spawn(open_link(nav_opener.clone(), url.clone()));
                     }
                     false
                 })

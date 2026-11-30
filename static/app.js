@@ -368,8 +368,34 @@ async function fetchSessions() {
   onTerms(r.terms);
   renderSessions();
   renderTabbar();
-  if (state.data) renderSendNote();
+  if (state.data) { renderSendNote(); syncForks(); }
 }
+// 正开着的主线又分出了支线、支线有了新进展:标题栏的列表和正文里的卡片跟着更新
+function syncForks() {
+  const d = state.data, fs = state.sessions.find(s => s.id === d.meta.id)?.forks;
+  if (!fs || $('#view').matches('.stars, .file') || JSON.stringify(fs) === JSON.stringify(d.forks || [])) return;
+  const hit = () => d.turns.filter(t => forksIn(t).length).map(t => t.n), redraw = new Set(hit());
+  d.forks = fs;
+  hit().forEach(n => redraw.add(n));
+  patchSession(redraw, d.turns.length);
+}
+// 支线按最近更新排;侧栏里每个主线下最多列 5 条(正在看的那条总在)
+const forksByTime = fs => [...fs].sort((a, b) => (b.updated || '').localeCompare(a.updated || ''));
+const forkMeta = f => `${f.active ? '<span class="dot live" title="还在跑"></span>' : ''}${fmtTime(f.updated)} · ${f.questions} 问`;
+function forkRows(s) {
+  const all = forksByTime(s.forks || []), show = all.filter((f, i) => i < 5 || f.id === state.sid);
+  return show.map(f => `<a class="sess fork${f.id === state.sid ? ' on' : ''}" href="#/s/${esc(f.id)}" title="${esc(f.title)}">
+        <div class="t"><span class="fk">⑂</span> ${esc(f.title)}</div><div class="m">${forkMeta(f)}</div></a>`).join('') +
+    (all.length > show.length ? `<a class="sess fork more" href="#/s/${s.id}">还有 ${all.length - show.length} 条,在主线标题栏的支线列表里</a>` : '');
+}
+function forkMenu(forks) {
+  const live = forks.filter(f => f.active).length;
+  return `<details class="fork-menu"><summary title="支线列表">⑂ ${forks.length} 条支线${live ? ` · ${live} 条在跑` : ''}</summary><div class="pop">` +
+    forksByTime(forks).map(f => `<a href="#/s/${esc(f.id)}"><span class="t">${esc(f.title)}</span><span class="m">${forkMeta(f)}</span></a>`).join('') + '</div></details>';
+}
+document.addEventListener('click', e => {  // 点别处、点了其中一条:收起支线列表
+  document.querySelectorAll('.fork-menu[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.pop a')) d.open = false; });
+});
 
 function renderSessions() {
   if (!state.listLoaded) return;  // 列表还没取到:先空着,别显示"没有匹配的会话"
@@ -382,7 +408,7 @@ function renderSessions() {
     if (s.cwd?.startsWith('/')) allCwds.add(s.cwd);
     if (sessCli(s) !== cli.cur) continue;  // 每个命令行的会话分开列,不混在一起
     if (state.src !== 'all' && (s.via?.platform || 'local') !== state.src) continue;
-    if (kw && !`${s.title} ${s.first_q} ${s.cwd} ${s.id} ${s.via?.label || ''}`.toLowerCase().includes(kw)) continue;
+    if (kw && !`${s.title} ${s.first_q} ${s.cwd} ${s.id} ${s.via?.label || ''} ${(s.forks || []).map(f => f.title).join(' ')}`.toLowerCase().includes(kw)) continue;
     if (!groups.has(s.cwd)) groups.set(s.cwd, []);
     groups.get(s.cwd).push(s);
   }
@@ -399,7 +425,7 @@ function renderSessions() {
       list.map(s => `<a class="sess${s.id === state.sid ? ' on' : ''}" href="#/s/${s.id}">
         <div class="t">${esc(s.title)}</div>
         <div class="m">${s.running ? statusBadge(s) : ''}${s.via ? `<span class="badge via" title="在 ${esc(s.via.label)} 里开的会话">${esc(s.via.label)}</span>` : ''}${s.active ? '<span class="dot live" title="记录正在更新"></span>' : ''}${fmtTime(s.mtime)} · ${s.questions} 问
-        ${s.noted ? '<span class="badge">整理版</span>' : ''}</div></a>`).join('') + '</div>';
+        ${s.noted ? '<span class="badge">整理版</span>' : ''}</div></a>${forkRows(s)}`).join('') + '</div>';
   }).join('');
   // 别的项目(只有其他命令行的会话):收在底下,也能用当前命令行新开
   const label = cliInfo(cli.cur)?.label || 'Claude Code';
@@ -535,7 +561,7 @@ $('#search').placeholder = PH[searchMode()];
 const TAB_MAX = 20, CACHE_MAX = 6;
 const tabset = { list: [], cache: new Map(), drag: null };
 try { tabset.list = JSON.parse(localGet('tabs', '[]')).filter(t => t?.id); } catch {}
-const saveTabs = () => localSet('tabs', JSON.stringify(tabset.list.map(({ id, title }) => ({ id, title }))));
+const saveTabs = () => localSet('tabs', JSON.stringify(tabset.list.map(({ id, title, used }) => ({ id, title, used }))));
 const tabIdx = id => tabset.list.findIndex(t => t.id === id);
 // 文件也能成为标签(从回答里的链接、文件面板打开的 md / 图片 / 代码…):id 是 "f:" + 路径。会话 id 不含冒号,不会撞
 const FILE_TAB = 'f:';
@@ -558,9 +584,9 @@ function openTab(sid) {
       const old = tabset.list.filter(x => x.id !== sid).sort((a, b) => (a.used || 0) - (b.used || 0))[0];
       tabset.list.splice(tabIdx(old.id), 1); tabset.cache.delete(old.id);
     }
-    saveTabs();
   }
   t.used = Date.now();
+  saveTabs();
   renderTabbar();
 }
 function closeTab(id) {
@@ -568,7 +594,9 @@ function closeTab(id) {
   if (i < 0) return;
   tabset.list.splice(i, 1); tabset.cache.delete(id); saveTabs();
   if (id === curTab()) {  // 关掉的是当前标签:去右边那个,没有就左边那个
-    const n = tabset.list[i] || tabset.list[i - 1];
+    let n = tabset.list[i] || tabset.list[i - 1];
+    // 文件、支线是从别处点开的临时页:回到打开它之前看的那个标签
+    if (isFileTab(id) || id.includes('_')) n = tabset.list.reduce((a, t) => (t.used || 0) > (a?.used || 0) ? t : a, null) || n;
     location.hash = n ? tabHref(n.id) : '#';
   }
   renderTabbar();
@@ -777,13 +805,23 @@ function renderHead() {
   document.title = meta.title + ' · MeowNotebook';
   const tab = tabset.list[tabIdx(meta.id)];
   if (tab && meta.title && tab.title !== meta.title) { tab.title = meta.title; saveTabs(); renderTabbar(); }
+  const fk = meta.fork, forks = state.data.forks || [];
+  // 标题栏收起时(默认)标题旁边只留这些
+  setHTML($('#brief'), [
+    active ? '<span class="dot live" title="记录更新中 · 自动刷新"></span>' : '', `<span>${meta.questions} 问</span>`,
+    fk ? `<span class="fork-of">⑂ 从 <a href="#/s/${esc(fk.parent)}">${esc(fk.parent_title || fk.parent)}</a> 分出 · 只读</span>` : '',
+    forks.length ? forkMenu(forks) : '',
+    note && state.tab === 'note' ? '<span class="badge">整理版</span>' : '',
+  ].join(''));
   setHTML($('#sub'), [
+    fk ? `<span class="fork-of">⑂ 支线 · 从 <a href="#/s/${esc(fk.parent)}">${esc(fk.parent_title || fk.parent)}</a> 分出,只读(要接着问请在 cc 里打开这条支线)</span>` : '',
+    forks.length ? forkMenu(forks) : '',
     active ? '<span><span class="dot live"></span> 记录更新中 · 自动刷新</span>' : '',
     `<span>${esc(meta.cwd || '')}</span>`, `<span>${fmtTime(meta.started)} → ${fmtTime(meta.updated)}</span>`,
     `<span>${meta.questions} 问</span>`, `<span><code>${meta.id}</code></span>`,
   ].join(''));
   // 还没有记录的 codex / agy 终端:"resume / qa-notes 命令"没有意义(codex 有记录后就有)
-  $('#s-actions').querySelectorAll('[data-copy]').forEach(b => { b.hidden = !!state.data.pending && !!meta.cli && meta.cli !== 'claude'; });
+  $('#s-actions').querySelectorAll('[data-copy]').forEach(b => { b.hidden = !!fk || (!!state.data.pending && !!meta.cli && meta.cli !== 'claude'); });
   const noteBtn = $('#tabs [data-tab=note]');
   noteBtn.disabled = !note;
   renderSendNote();
@@ -822,6 +860,19 @@ function renderSession() {
   markArticle();
   syncDock();
 }
+
+// 标题栏默认收成一行(标题 + 几问),右边的箭头展开目录、时间、编号、复制按钮和"整理版 / 原始问答"
+function setHeadOpen(on) {
+  $('#view').classList.toggle('compact', !on);
+  const b = $('#head-toggle');
+  b.title = on ? '收起标题栏' : '展开:目录、时间、会话编号、整理版 / 原始问答、显示选项';
+  b.setAttribute('aria-expanded', on); b.setAttribute('aria-label', b.title);
+}
+setHeadOpen(localGet('head', '0') === '1');
+$('#head-toggle').addEventListener('click', () => {
+  const on = $('#view').classList.contains('compact');
+  localSet('head', on ? '1' : '0'); setHeadOpen(on); layoutMap();
+});
 
 function tabBtns(tab) {
   document.querySelectorAll('#tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
@@ -898,6 +949,13 @@ function renderNote(note) {
   renderMap(hs.map(h => ({ id: h.id, text: h.textContent, len: h.textContent.length * 3, lv: +h.tagName[1] })));
 }
 
+// 这一轮进行时分出去的支线(cc 里 fork 出、和主线同时在后台跑的那一路):按开始时间落在这一轮和下一轮之间
+function forksIn(t) {
+  const fs = state.data?.forks;
+  if (!fs?.length || !t.ts) return [];
+  const next = state.data.turns[t.n]?.ts;  // n 从 1 开始,turns[n] 就是下一轮
+  return fs.filter(f => f.started && f.started >= t.ts && (!next || f.started < next));
+}
 function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.length - 1]) {
   const label = { question: '问', command: '命令', shell: 'Shell', summary: '上下文压缩摘要' };
   const items = turns.filter(t => showMisc || t.kind === 'question' || t.kind === 'summary');
@@ -921,6 +979,7 @@ function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.leng
       ? `<details><summary>上下文压缩摘要(点击展开)</summary><div class="md">${renderMD(t.q)}</div></details>`
       : `<div class="md">${t.kind === 'question' ? renderMD(t.q) : `<code>${esc(t.q)}</code>`}</div>`;
     const pending = active && t === last && (!t.texts.length || fl.at(-1)?.at === t.texts.length);  // 追问之后还没有回答也算
+    const forks = forksIn(t);
     return `<section class="turn" id="t${t.n}">
       <div class="q ${t.kind}"><div class="lab"><span>#${t.n} ${label[t.kind] || t.kind}</span><span>${fmtTime(t.ts)}</span><span class="sp"></span>${
         t.kind === 'question' && sid ? starBtn(sid, t.ts) : ''}</div>${q}${sid && t.q_images?.length ? imgGrid(sid, t.q_images) : ''}</div>
@@ -931,6 +990,8 @@ function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.leng
         ${t.notes.map(n => `<div class="md">${renderMD(n)}</div>`).join('')}
         ${pending ? '<div class="pending">回答生成中…</div>' : ''}
       </div>` : ''}
+      ${forks.map(f => `<a class="fork-card" href="#/s/${esc(f.id)}"><span class="fk">⑂ 支线</span><span class="ft">${esc(f.title)}</span>` +
+        `<span class="fm">${f.questions} 问 · ${fmtTime(f.started)}${f.active ? ' · <span class="dot live"></span> 进行中' : ''}</span></a>`).join('')}
     </section>`;
   }).join('');
 }
@@ -1187,9 +1248,9 @@ async function loadTerms() {
 const resumeCmd = () => state.data?.meta.cli === 'codex' ? 'codex resume' : '--resume';
 function syncDock() {
   requestAnimationFrame(layoutMap);
-  const idle = !state.data || $('#view').classList.contains('stars') || $('#view').classList.contains('file');
+  const idle = !state.data || !!state.data.meta?.fork || $('#view').classList.contains('stars') || $('#view').classList.contains('file');  // 支线只读,没有终端
   if (dock.classList.contains('idle') !== idle) { dock.classList.toggle('idle', idle); renderZones(); }
-  if (idle) { dock.classList.remove('on'); setZoneInfo(); return detachTerm(); }
+  if (idle) { dock.classList.remove('on'); setZoneInfo(); renderComposer(); return detachTerm(); }
   const t = tv.bySid.get(state.data.meta.id);
   if (t) {
     dock.classList.add('on');
@@ -1260,7 +1321,7 @@ addEventListener('pagehide', () => cmSaveDraft(true));
 document.addEventListener('visibilitychange', () => { if (document.hidden) cmSaveDraft(true); });
 function renderComposer() {
   const box = $('#composer');
-  const show = !!state.data && !$('#view').hidden && !$('#view').matches('.file, .stars, .summary');
+  const show = !!state.data && !state.data.meta?.fork && !$('#view').hidden && !$('#view').matches('.file, .stars, .summary');
   box.hidden = !show;
   if (!show) return;
   const sid = state.data.meta.id;
@@ -1778,6 +1839,8 @@ async function attachTerm(name) {
   // 各家输入法不一样。这里不猜走哪条路:从上次按键 / 上次 input 起 xterm 一个字符都没发,才由这里补发 input 里的文字。
   // 拼音组字(composition)仍由 xterm 处理,它的 input 是 insertCompositionText,不在下面的表里。
   tv.dataN = tv.mark = 0;
+  // 不回答"你是什么终端"的查询(tmux 连上时会问):网络慢时这个回答会被拆开、迟到,tmux 就当成打字,输入框里冒出 ?1;2c
+  for (const id of [{ final: 'c' }, { prefix: '>', final: 'c' }]) tv.term.parser.registerCsiHandler(id, () => true);
   tv.term.onData(d => { tv.dataN++; sendInput(d); });
   const keylog = localGet('keylog', '') === '1';  // 排查用:localStorage 里设 ccnb.keylog = 1,控制台打印按键和输入事件
   tv.term.attachCustomKeyEventHandler(e => {
@@ -1952,10 +2015,54 @@ $('#side-files').addEventListener('click', e => {
 $('#fs-home').addEventListener('click', () => loadDir(state.data?.meta.cwd || fs.lastCwd || '~'));
 $('#fs-hidden').addEventListener('change', () => loadDir(fs.dir || '~'));
 
+// SVG:左边代码、右边图,中间的分隔条可以拖(双击恢复各一半,拖到头只看一边)。
+// 图放在 <img> 里:浏览器不会执行里面的脚本、也不加载外部资源,不可信的 SVG 也碰不到本站
+let svgUrl = null;
+function svgImage(text) {
+  let t = text.replace(/^\uFEFF/, '').replace(/^(\s*<\?xml[^>]*?)\s+encoding\s*=\s*(["'])[^"']*\2/, '$1');  // 文字已按 UTF-8 交给浏览器
+  if (!/<svg\b[^>]*\sxmlns\s*=/.test(t)) t = t.replace(/<svg\b/, '<svg xmlns="http://www.w3.org/2000/svg"');
+  if (svgUrl) URL.revokeObjectURL(svgUrl);
+  return svgUrl = URL.createObjectURL(new Blob([t.trimStart()], { type: 'image/svg+xml' }));
+}
+function svgSplit(art, code, text) {
+  art.innerHTML = `<div class="svg-split">${code}<div class="svg-bar" role="separator" tabindex="0" title="拖动调整比例;双击恢复各一半"></div>
+    <div class="svg-pic"><img alt="SVG 预览" draggable="false"></div></div>`;
+  const box = art.querySelector('.svg-split'), bar = box.querySelector('.svg-bar'), img = box.querySelector('img');
+  img.onerror = () => { box.querySelector('.svg-pic').innerHTML = '<div class="hint">画不出来:SVG 的内容有语法错误。</div>'; };
+  img.src = svgImage(text);
+  let pct = 50;
+  const set = (p, save) => {
+    pct = !(p >= 0) ? 50 : p < 8 ? 0 : p > 92 ? 100 : p;
+    box.style.setProperty('--split', pct / 100);
+    box.classList.toggle('no-code', pct === 0); box.classList.toggle('no-pic', pct === 100);
+    if (save) localSet('svgSplit', pct);
+  };
+  set(parseFloat(localGet('svgSplit', '50')));
+  bar.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); bar.setPointerCapture(e.pointerId); box.classList.add('dragging');
+  });
+  bar.addEventListener('pointermove', e => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    const b = box.getBoundingClientRect(), col = getComputedStyle(box).flexDirection === 'column';  // 窄屏是上下排
+    set((col ? (e.clientY - b.top) / b.height : (e.clientX - b.left) / b.width) * 100);
+  });
+  bar.addEventListener('lostpointercapture', () => { box.classList.remove('dragging'); set(pct, true); });
+  bar.addEventListener('dblclick', () => set(50, true));
+  bar.addEventListener('keydown', e => {
+    const d = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key];
+    if (!d) return;
+    e.preventDefault(); e.stopPropagation();
+    set(pct === 0 && d > 0 ? 10 : pct === 100 && d < 0 ? 90 : pct + d * 4, true);
+  });
+}
+
 async function openFile(path, line) {
   state.sid = null; state.data = null; state.version = null;
   detachTerm();
+  const here = pageHash();
   const r = await fetch(`/api/fs/read?path=${encodeURIComponent(path)}`).then(r => r.json()).catch(() => ({ error: '网络错误' }));
+  if (pageHash() !== here) return;
   $('#empty').hidden = true; $('#view').hidden = false;
   $('#view').classList.remove('stars', 'summary'); $('#view').classList.add('file'); $('#star-link').classList.remove('on'); $('#sum-link').classList.remove('on');
   renderSessions();
@@ -1987,7 +2094,8 @@ async function openFile(path, line) {
       if (r.text.length < 400000) body = r.lang && hljs.getLanguage(r.lang)
         ? hljs.highlight(r.text, { language: r.lang, ignoreIllegals: true }).value : body;
     } catch {}
-    art.innerHTML = `<div class="code-wrap"><pre class="gutter">${lines.map((_, i) => i + 1).join('\n')}</pre><pre class="src"><code class="hljs">${body}</code></pre></div>`;
+    const code = `<div class="code-wrap"><pre class="gutter">${lines.map((_, i) => i + 1).join('\n')}</pre><pre class="src"><code class="hljs">${body}</code></pre></div>`;
+    if (/\.svg$/i.test(r.name)) svgSplit(art, code, r.text); else art.innerHTML = code;
     renderMap([]);
     if (line) {
       const wrap = art.querySelector('.code-wrap'), lh = parseFloat(getComputedStyle(wrap).lineHeight) || 20;
@@ -2043,6 +2151,14 @@ document.addEventListener('click', async e => {
   if (location.hash === '#/stars' && !on) renderStars();
 });
 
+// 有上次取到的列表就马上画出来,取到新的、确实变了再重画
+async function openStars() {
+  const had = JSON.stringify(state.stars);
+  renderStars();
+  if (!state.stars.length) $('#article').innerHTML = '<div class="hint">加载中…</div>';
+  await loadStars();
+  if (pageHash() === '#/stars' && (!state.stars.length || JSON.stringify(state.stars) !== had)) renderStars();
+}
 function renderStars() {
   $('#empty').hidden = true; $('#view').hidden = false;
   $('#view').classList.remove('file', 'summary'); $('#view').classList.add('stars'); detachTerm(); $('#star-link').classList.add('on');
@@ -2063,7 +2179,10 @@ const sum = { list: [], cur: null, mode: localGet('sum-mode', 'day'), timer: nul
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const dayAgo = n => { const d = new Date(); d.setDate(d.getDate() - n); return isoDay(d); };
 
+// 等数据时可能已经点去别的页面:回来晚了就不画,否则会盖住刚打开的会话(网址已是那个会话,再点也没反应)
+const pageHash = () => imgv.open ? imgv.under : location.hash;
 async function openSummary(id) {
+  const here = pageHash();
   $('#empty').hidden = true; $('#view').hidden = false;
   $('#view').classList.remove('file'); $('#view').classList.add('stars', 'summary'); detachTerm();
   $('#star-link').classList.remove('on'); $('#sum-link').classList.add('on');
@@ -2072,6 +2191,7 @@ async function openSummary(id) {
   $('#sub').innerHTML = '<span>按你的要求,让 cc 总结某一天或一段时间里的问答</span><span>存放在本地 data/summaries/</span>';
   if (!$('#sum-form')) renderSumForm();
   const [l, cur] = await Promise.all([api('/api/summaries').catch(() => null), id ? api('/api/summaries/' + id).catch(() => null) : null]);
+  if (pageHash() !== here) return;
   if (l) sum.list = l.summaries;
   sum.cur = cur && !cur.error ? cur : null;
   renderSumBody();
@@ -2344,7 +2464,16 @@ function toggleZone(zn) {
   if (!z.panels.length) return;
   z.open = !z.open; saveLayout(); renderZones();
 }
-document.querySelectorAll('#rail [data-panel]').forEach(b => b.addEventListener('click', () => showPanel(b.dataset.panel, true)));
+document.querySelectorAll('#rail [data-panel]').forEach(b => b.addEventListener('click', () => {
+  // 在收藏 / 总结页点"会话":回到刚才的会话并展开列表,而不是把列表收起来
+  if (b.dataset.panel === 'sessions' && $('#view').matches('.stars') && !$('#view').hidden && !narrow.matches) {
+    showPanel('sessions');
+    const sid = state.lastSid || [...tabset.list].filter(t => !isFileTab(t.id)).sort((x, y) => (y.used || 0) - (x.used || 0))[0]?.id;
+    if (sid) location.hash = '#/s/' + sid;
+    return;
+  }
+  showPanel(b.dataset.panel, true);
+}));
 
 // 标题栏:点标签切换,拖标签移动;"…"菜单;"−"收起
 const zdrag = { p: null, x: 0, y: 0, on: false, target: null };
@@ -2553,7 +2682,7 @@ function route() {
     stash(); openTab(FILE_TAB + path); openFile(path, f[2] ? +f[2] : null); return;
   }
   if (location.hash === '#/stars') {
-    stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); loadStars().then(renderStars); return;
+    stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); openStars(); return;
   }
   const sm = location.hash.match(/^#\/summary(?:\/([\w-]+))?$/);
   if (sm) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); openSummary(sm[1] || null); return; }
@@ -2561,7 +2690,8 @@ function route() {
   const sid = m ? m[1] : null;
   if (m?.[2]) state.jump = +m[2];
   if (sid && sid === state.sid && state.data && state.jump) { state.tab = 'raw'; renderSession(); jumpToTurn(); return; }
-  if (sid === state.sid && (sid || !$('#empty').hidden) && !$('#view').classList.contains('file')) return;
+  if (sid === state.sid && (sid || !$('#empty').hidden) && !$('#view').matches('.file, .stars')) return;
+  if (sid) state.lastSid = sid;
   stash();
   state.sid = sid; state.data = null; state.version = null;
   if (!sid) { $('#view').hidden = true; $('#empty').hidden = false; detachTerm(); }
@@ -2577,7 +2707,7 @@ window.addEventListener('hashchange', () => { route(); reportFocus(); });
 const pageId = crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now();
 function reportFocus() {
   if (document.hidden) return;
-  post('/api/focus', { page: pageId, sid: state.sid }).catch(() => {});
+  post('/api/focus', { page: pageId, sid: state.sid?.split('_')[0] ?? null }).catch(() => {});
 }
 window.addEventListener('focus', reportFocus);
 
@@ -2592,7 +2722,7 @@ function refreshList() {  // 记录在写时每秒都有变化,列表最多 5 �
 function onChanged(ids) {
   if (document.hidden) { live.missed = true; return; }
   const known = new Set(state.sessions.map(s => s.id));
-  if (state.sid && (ids.includes(state.sid) || ids.some(id => !known.has(id)))) loadSession(false, true);
+  if (state.sid && (ids.includes(state.sid) || ids.some(id => !known.has(id) && !id.includes('_')))) loadSession(false, true);  // 带 _ 的是支线,不在列表里
   refreshList();
 }
 function connectLive() {
@@ -2664,14 +2794,157 @@ if (shell) {
   b.hidden = false;
   const lines = shell.fw.length ? shell.fw.map((f, i) => `localhost:${f.local} → ${f.host}:${f.remote}${i ? '' : '(网页)'}`) : [location.host + '(直接打开)'];
   b.title = `已连接 ${shell.srv}\n` + lines.join('\n');
-  pop.innerHTML = `<div class="t"><span class="dot live"></span>${esc(shell.srv || location.host)}</div>
+  let auto = null;  // 客户端自动转发的端口;null = 还没收到(旧版客户端没有这功能,或网站是旧的)
+  let why = '还没收到客户端的端口列表';
+  // 链接写服务器上的端口号:客户端会换成实际转发到的本机端口,再交给系统浏览器
+  const autoList = () => !auto ? (shell.fw.length ? `<div class="sub2">自动转发</div><ul><li><span class="nm">${esc(why)}</span></li></ul>` : '') : `<div class="sub2">自动转发(终端里的程序开了端口就会出现)</div>` + (auto.length ? `<ul>${auto.map(f =>
+    `<li><span class="k">自动</span><span>${f.local}${f.local !== f.remote ? ' → ' + f.remote : ''}</span><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>` +
+    `<a href="http://localhost:${f.remote}/" target="_blank">打开</a></li>`).join('')}</ul>` : '<ul><li><span class="nm">现在没有</span></li></ul>');
+  const draw = () => { pop.innerHTML = `<div class="t"><span class="dot live"></span>${esc(shell.srv || location.host)}</div>
     <div class="sub2">桌面客户端 ${esc(shell.v)} · ${esc(shell.ch)} · ${shell.fw.length ? 'SSH 端口转发(ssh -L)' : '直接打开网址'}</div>
     ${shell.fw.length ? `<ul>${shell.fw.map((f, i) => `<li><span class="k">${i ? '转发' : '网页'}</span><span>${f.local} → ${esc(f.host)}:${f.remote}</span>${i ? `<a href="http://localhost:${f.local}/" target="_blank">打开</a>` : ''}</li>`).join('')}</ul>` : ''}
-    ${shell.home ? '<button class="go btn-primary" id="conn-home">切换服务器 / 管理转发</button>' : ''}`;
-  b.addEventListener('click', () => { pop.hidden = !pop.hidden; });
+    ${autoList()}
+    ${shell.home ? '<button class="go btn-primary" id="conn-home">切换服务器 / 管理转发</button>' : ''}`; };
+  draw();
+  window.ccnbPorts = list => {  // 客户端每隔几秒调用一次
+    if (auto && JSON.stringify(auto) === JSON.stringify(list)) return;
+    const fresh = auto ? list.filter(f => !auto.some(x => x.remote === f.remote)) : [];
+    auto = list; draw();
+    b.querySelector('.cnum').textContent = list.length || '';
+    if (fresh.length) toast('已自动转发 ' + fresh.map(f => `localhost:${f.local}`).join('、'));
+  };
+  b.addEventListener('click', async () => {
+    pop.hidden = !pop.hidden;
+    if (pop.hidden || auto) return;
+    try {  // 没收到列表:分清是网站旧还是客户端旧
+      const res = await fetch('/api/ports');
+      why = res.status === 404 ? '网站还是旧版,重启后才支持' : `没收到客户端的端口列表(客户端 ${shell.v} 可能还没有这个功能,需要更新)`;
+    } catch { why = '连不上网站'; }
+    if (!auto) draw();
+  });
   document.addEventListener('pointerdown', e => { if (!e.target.closest('#conn-pop, #conn-btn')) pop.hidden = true; });
-  $('#conn-home')?.addEventListener('click', () => { location.href = shell.home; });
+  pop.addEventListener('click', e => { if (e.target.closest('#conn-home')) location.href = shell.home; });
 }
+// ---------- 悬浮球:到服务器的延迟、三个 agent 的额度 ----------
+const ball = { el: $('#ball'), pop: $('#ball-pop'), rtt: [], agents: null, timer: 0, pingT: 0, pinging: false, fast: 0 };
+const ballOn = () => localGet('ball', '1') === '1';
+const rttColor = ms => ms == null ? 'var(--danger)' : ms < 150 ? 'var(--live)' : ms < 500 ? '#d97706' : 'var(--danger)';
+const usedColor = u => u >= 90 ? 'var(--danger)' : u >= 70 ? '#d97706' : 'var(--live)';
+// 重置时间已过:那个窗口已经清零,旧数字不作数
+const winUsed = w => w.reset && w.reset * 1000 < Date.now() ? 0 : w.used;
+const ballShort = id => ({ claude: 'C', codex: 'X', agy: 'A' })[id] || id[0].toUpperCase();
+function untilText(w) {
+  if (!w.reset) return w.reset_text ? w.reset_text + ' 重置' : '';
+  const m = Math.round((w.reset * 1000 - Date.now()) / 60000);
+  if (m <= 0) return '已重置';
+  return (m < 60 ? `${m} 分钟` : m < 1440 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${Math.floor(m / 1440)} 天 ${Math.floor(m % 1440 / 60)} 小时`) + '后重置';
+}
+async function ballPing() {
+  if (!ballOn() || document.hidden || ball.pinging) return;
+  ball.pinging = true; ball.pingT = Date.now();
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 8000), t0 = performance.now();
+  let ms = null;
+  try { const r = await fetch('/api/version', { signal: ctl.signal, cache: 'no-store' }); await r.text(); if (r.ok) ms = Math.round(performance.now() - t0); } catch {}
+  clearTimeout(timer); ball.pinging = false;
+  if (document.hidden) return;  // 测的中途切到后台了,数字不准
+  ball.rtt.push(ms); if (ball.rtt.length > 40) ball.rtt.shift();
+  drawBall();
+}
+async function ballQuota(why) {
+  if (!ballOn()) return;
+  const r = await (why ? post('/api/quota', { why }) : api('/api/quota')).catch(() => null);
+  if (!r?.agents) { ball.agents ??= []; drawBall(); return; }
+  ball.agents = r.agents; drawBall();
+  clearTimeout(ball.fast);
+  if (r.agents.some(a => a.busy)) ball.fast = setTimeout(ballQuota, 3000);  // 正在查:等结果
+}
+function drawBall() {
+  const ms = ball.rtt.at(-1), m = ball.el.querySelector('.ms');
+  m.textContent = !ball.rtt.length ? '–' : ms == null ? '断开' : ms < 1000 ? ms + 'ms' : (ms / 1000).toFixed(1) + 's';
+  m.style.color = ball.rtt.length ? rttColor(ms) : '';
+  const tops = (ball.agents || []).map(a => ({ a, u: a.windows.length ? Math.max(...a.windows.map(winUsed)) : null }));
+  setHTML(ball.el.querySelector('.bars'), tops.map(({ a, u }) =>
+    `<i><b style="height:${u == null ? 0 : Math.max(6, u)}%;background:${usedColor(u || 0)}"></b><s>${esc(ballShort(a.id))}</s></i>`).join(''));
+  ball.el.title = ['到服务器 ' + m.textContent, ...tops.map(({ a, u }) => `${a.label} ${u == null ? '暂无数据' : `最紧的一项已用 ${Math.round(u)}%`}`)].join('\n');
+  if (!ball.pop.hidden) drawBallPop();
+}
+function drawBallPop() {
+  const ok = ball.rtt.filter(x => x != null), lost = ball.rtt.length - ok.length, top = Math.max(100, ...ok), now = ball.rtt.at(-1);
+  const avg = ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null;
+  const age = a => { const m = Math.round((Date.now() / 1000 - a.at) / 60); return m < 1 ? '刚刚' : m < 60 ? m + ' 分钟前' : fmtTime(a.at); };
+  const busy = ball.agents?.some(a => a.busy);
+  setHTML(ball.pop, `<div class="bp-h"><b>到服务器的延迟</b><span class="sp"></span><b style="color:${rttColor(now)}">${ball.rtt.length ? now == null ? '没有响应' : now + ' ms' : '测量中'}</b></div>
+    <div class="bp-spark">${ball.rtt.map(x => `<i style="height:${x == null ? 100 : Math.max(6, x / top * 100)}%;background:${rttColor(x)}"></i>`).join('')}</div>
+    <div class="bp-sub">最近 ${ball.rtt.length} 次${avg != null ? ` · 平均 ${avg} · 最低 ${Math.min(...ok)} · 最高 ${Math.max(...ok)} ms` : ''}${lost ? ` · 失败 ${lost} 次` : ''}</div>
+    <div class="bp-h"><b>额度</b><span class="sp"></span><button class="link" data-refresh ${busy ? 'disabled' : ''}>${busy ? '正在查…' : '刷新'}</button></div>` +
+    (ball.agents == null ? '<div class="bp-sub">读取中…</div>' : !ball.agents.length ? '<div class="bp-sub">读不到额度:网络不通、网站还没重启到新版本,或服务器上没装这几个命令行。</div>' : ball.agents.map(a =>
+      `<div class="bp-a"><div class="bp-n"><svg class="ct-i"><use href="#i-cli-${esc(a.id)}"/></svg><b>${esc(a.label)}</b>${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}<span class="sp"></span><span class="bp-sub">${a.busy ? '正在查…' : a.at ? age(a) : ''}</span></div>` +
+      a.windows.map(w => { const u = winUsed(w); return `<div class="bp-w"><span class="k">${esc(w.name)}</span><i class="ci-bar"><i style="width:${u}%;background:${usedColor(u)}"></i></i><span class="v">已用 ${Math.round(u)}%</span><span class="r">${esc(untilText(w))}</span></div>`; }).join('') +
+      (a.error ? `<div class="bp-err">${a.windows.length ? '这次没查到,上面是旧数据:' : '没查到:'}${esc(a.error)}</div>` : !a.windows.length && !a.busy ? '<div class="bp-sub">还没查过,点"刷新"</div>' : '') + '</div>').join('')));
+  placeBallPop();
+}
+function placeBall(x, y) {
+  const w = ball.el.offsetWidth || 54, h = ball.el.offsetHeight || 54;
+  ball.x = Math.max(4, Math.min(innerWidth - w - 4, x)); ball.y = Math.max(4, Math.min(innerHeight - h - 4, y));
+  ball.el.style.left = ball.x + 'px'; ball.el.style.top = ball.y + 'px';
+  if (!ball.pop.hidden) placeBallPop();
+}
+function placeBallPop() {
+  const b = ball.el.getBoundingClientRect(), p = ball.pop, w = p.offsetWidth, h = p.offsetHeight;
+  p.style.left = Math.max(8, Math.min(innerWidth - w - 8, b.left + b.width / 2 < innerWidth / 2 ? b.right + 8 : b.left - w - 8)) + 'px';
+  p.style.top = Math.max(8, Math.min(innerHeight - h - 8, b.top + b.height / 2 - h / 2)) + 'px';
+}
+// 位置存成占窗口的比例:窗口大小变了也在差不多的地方
+function ballHome() {
+  let p = [1, .62];
+  try { const s = JSON.parse(localGet('ballPos', 'null')); if (Array.isArray(s) && s.every(Number.isFinite)) p = s; } catch {}
+  placeBall(p[0] * (innerWidth - 62) + 4, p[1] * (innerHeight - 62) + 4);
+}
+{
+  let d = null, moved = false;
+  ball.el.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    moved = false; d = { id: e.pointerId, dx: e.clientX - ball.x, dy: e.clientY - ball.y, x0: e.clientX, y0: e.clientY };
+    ball.el.setPointerCapture(e.pointerId);
+  });
+  ball.el.addEventListener('pointermove', e => {
+    if (!d || e.pointerId !== d.id) return;
+    if (!moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5) return;
+    moved = true; ball.el.classList.add('drag'); placeBall(e.clientX - d.dx, e.clientY - d.dy);
+  });
+  ball.el.addEventListener('lostpointercapture', () => {
+    d = null; ball.el.classList.remove('drag');
+    if (moved) localSet('ballPos', JSON.stringify([(ball.x - 4) / Math.max(1, innerWidth - 62), (ball.y - 4) / Math.max(1, innerHeight - 62)]));
+  });
+  ball.el.addEventListener('click', () => {
+    if (moved) { moved = false; return; }
+    ball.pop.hidden = !ball.pop.hidden;
+    if (!ball.pop.hidden) { drawBallPop(); ballPing(); ballQuota('open'); }
+  });
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('#ball, #ball-pop')) ball.pop.hidden = true; });
+  ball.pop.addEventListener('click', e => { if (e.target.closest('[data-refresh]')) ballQuota('manual'); });
+  addEventListener('keydown', e => { if (e.key === 'Escape') ball.pop.hidden = true; });
+  addEventListener('resize', ballHome);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) ballPing(); });
+}
+function setBall(on) {
+  localSet('ball', on ? '1' : '0');
+  ball.el.hidden = !on; ball.pop.hidden = true; $('#set-ball').checked = on;
+  clearInterval(ball.timer); clearTimeout(ball.fast);
+  if (!on) return;
+  ballHome(); ballPing(); ballQuota();
+  // 延迟:10 秒一次(面板开着 2 秒,节能模式 60 秒);额度:每分钟看一眼缓存,节能模式不自动去查
+  let n = 0;
+  ball.timer = setInterval(() => {
+    if (document.hidden) return;
+    const gap = !ball.pop.hidden ? 2000 : eco() ? 60000 : 10000;
+    if (Date.now() - ball.pingT >= gap - 100) ballPing();
+    if (++n % 30 === 0) ballQuota(eco() ? undefined : 'auto');
+  }, 2000);
+}
+$('#set-ball').addEventListener('change', e => setBall(e.target.checked));
+setBall(ballOn());
+
 function setTheme(t) {
   localSet('theme', t);
   if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;

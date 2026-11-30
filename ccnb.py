@@ -23,6 +23,7 @@ import base64
 import gzip
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -43,6 +44,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import ProxyHandler, build_opener
 
 import qqbot
+import quota
 import term
 import updater
 
@@ -75,6 +77,11 @@ TAG_RE = {
     "pasted": re.compile(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", re.S),
     "caveat": re.compile(r"<local-command-caveat>.*?</local-command-caveat>", re.S),
     "task": re.compile(r"<task-notification>(.*?)</task-notification>", re.S),
+    # 支线(fork)开头 cc 给它的说明,后面跟着"Your directive: <用户的问题>"(问题本身前一条已经记过)
+    "fork_boiler": re.compile(r"^\s*<fork-boilerplate>.*?</fork-boilerplate>", re.S),
+    # 回答进行中用户发的消息,cc 包一层说明转给正在跑的支线
+    "mid_turn": re.compile(r"^\s*The user sent a new message while you were working:\n(.*?)\n\nThis is how Claude Code surfaces "
+                           r"messages the user sends mid-turn.*$", re.S),
 }
 
 
@@ -105,6 +112,11 @@ def _clean_user_text(text):
         return None, ""
     if INTERRUPT_RE.match(text.strip()):
         return "interrupt", text.strip()
+    if TAG_RE["fork_boiler"].match(text):
+        return None, ""
+    m = TAG_RE["mid_turn"].match(text)
+    if m:
+        text = m.group(1)
     m = TAG_RE["cmd_name"].search(text)
     if m:
         args = TAG_RE["cmd_args"].search(text)
@@ -129,6 +141,7 @@ class SessionParser:
     文件变长后 feed() 只读新增的行(进行中的长会话每秒都在写,不必每次从头解析几十 MB)。"""
 
     TAIL = 64  # 记下已读部分最后这么多字节,续读前核对,文件被改写过就从头解析
+    SIDECHAIN = False  # 只读主线的行;支线(fork)的记录每行都标着 isSidechain,见 ForkParser
 
     def __init__(self, path):
         self.path = path
@@ -245,10 +258,10 @@ class SessionParser:
         if t in ("custom-title", "agent-name"):
             meta["title"] = d.get("customTitle") or d.get("agentName") or meta["title"]
             return
-        if t == "attachment" and not d.get("isSidechain"):
+        if t == "attachment" and bool(d.get("isSidechain")) == self.SIDECHAIN:
             self._follow(d)
             return
-        if t not in ("user", "assistant") or d.get("isSidechain"):
+        if t not in ("user", "assistant") or bool(d.get("isSidechain")) != self.SIDECHAIN:
             return
         ts = d.get("timestamp")
         meta["cwd"] = meta["cwd"] or d.get("cwd")
@@ -263,6 +276,12 @@ class SessionParser:
                 self._new_turn("summary", txt, ts)
                 return
             if d.get("isMeta"):
+                # 支线回答进行中用户发的消息:cc 包一层说明、标成 isMeta 转过去(主线是 queued_command 附件,见 _follow)
+                if self.SIDECHAIN and cur and (d.get("origin") or {}).get("kind") == "human":
+                    for b in _blocks(msg.get("content")):
+                        m = b.get("type") == "text" and TAG_RE["mid_turn"].match(b.get("text", ""))
+                        if m and m.group(1).strip():
+                            cur["follows"].append({"q": m.group(1).strip(), "ts": ts, "at": len(cur["texts"])})
                 return
             blocks = _blocks(msg.get("content"))
             if any(b.get("type") == "tool_result" for b in blocks):
@@ -481,8 +500,62 @@ class CodexParser(SessionParser):
         return super().result()
 
 
+class ForkParser(SessionParser):
+    """支线:cc 里 fork 出去、在后台和主线同时跑的那一路(主线不等它)。记录在 <会话>/subagents/agent-<id>.jsonl,
+    格式和会话一样,只是每行都标着 isSidechain。开头继承的主线上下文不在这个文件里(只有一条 fork-context-ref)。"""
+    SIDECHAIN = True
+
+
 def parser_for(path):
+    if is_fork_file(path):
+        return ForkParser(path)
     return CodexParser(path) if is_codex(path) else SessionParser(path)
+
+
+# ---------------------------------------------------------------- 支线(fork)
+# 网页里支线的 id 是 "<主线会话 id>_<agent id>"(会话 id 里没有下划线),记录文件是 <主线目录>/<会话 id>/subagents/agent-<agent id>.jsonl
+FORK_RE = re.compile(r"([0-9a-f-]{36})_(a[0-9a-f]+)")
+
+
+def is_fork_file(path):
+    return path.parent.name == "subagents" and path.name.startswith("agent-")
+
+
+def session_forks(path):
+    """主线会话的支线列表(只要 fork 出的,不要 cc 自己派的其他子 agent),按开始时间排。
+    会话换过 id(接续)时,旧 id 下分出的支线也算。"""
+    out = []
+    for path, mf in [(p, mf) for p in (path, *predecessors(path))
+                     for mf in (p.parent / p.stem / "subagents").glob("agent-*.meta.json")]:
+        try:
+            info = json.loads(mf.read_text())
+            if not info.get("isFork"):
+                continue
+            f = mf.with_name(mf.name[:-len(".meta.json")] + ".jsonl")
+            meta = cached_meta(f)
+            mtime = f.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        out.append({"id": f"{path.stem}_{f.stem[len('agent-'):]}", "title": info.get("description") or meta["title"],
+                    "questions": meta["questions"], "started": meta["started"], "updated": meta["updated"],
+                    "active": time.time() - mtime < ACTIVE_SECONDS})
+    return sorted(out, key=lambda x: x["started"] or "")
+
+
+def find_fork(fid):
+    """支线 id → (主线记录, 支线记录);找不到时 None。"""
+    m = FORK_RE.fullmatch(fid or "")
+    p = m and find_session(m.group(1))
+    if not p:
+        return None
+    f = p.parent / p.stem / "subagents" / f"agent-{m.group(2)}.jsonl"
+    return (p, f) if f.exists() else None
+
+
+def find_record(sid):
+    """会话或支线 id → 记录文件。"""
+    fork = find_fork(sid)
+    return fork[1] if fork else find_session(sid)
 
 
 def parse_session(path):
@@ -931,6 +1004,82 @@ def owner_message(owner):
             "请在原终端里继续,或先退出它再从网页继续。")
 
 
+_listen_memo = {}  # 监听 socket 的 inode → 要不要报给客户端({"port", "host", "name"} 或 None)
+_listen_lock = threading.Lock()
+_HELPERS = ("claude", "codex", "agy", "antigravity", "node-MainThread")  # cc 等自己内部用的端口
+
+
+def _hex_addr(h):
+    """/proc/net/tcp 里的地址(每 4 字节小端)→ 能从本机连上的地址。"""
+    raw = b"".join(bytes.fromhex(h[i:i + 8])[::-1] for i in range(0, len(h), 8))
+    a = ipaddress.ip_address(raw)
+    a = getattr(a, "ipv4_mapped", None) or a
+    return "127.0.0.1" if a.is_unspecified else str(a)
+
+
+def _listener_info(pid):
+    """这个进程是不是在 MeowNotebook 的终端里、或由 cc 启动的(环境变量会传给子孙进程,放到后台也认得);是则返回显示用的名字。"""
+    d = Path(f"/proc/{pid}")
+    env = (d / "environ").read_bytes().split(b"\0")
+    if not any(e == b"CLAUDECODE=1" or re.match(rb"TMUX=[^,]*/ccnb,", e) for e in env):
+        return None
+    comm = (d / "comm").read_text().strip()
+    exe = os.path.basename(os.readlink(d / "exe"))
+    argv0 = os.path.basename((d / "cmdline").read_bytes().split(b"\0")[0].decode(errors="replace"))
+    if pid == os.getpid() or {comm, exe, argv0} & set(_HELPERS) or comm.startswith("tmux"):
+        return None
+    return f"{comm} · {os.path.basename(os.readlink(d / 'cwd')) or '/'}"
+
+
+def listening_ports():
+    """MeowNotebook 终端里启动的程序(hexo、http.server、Jupyter…)正在监听的端口,桌面客户端据此自动转发。
+    只有 Linux 有 /proc;别的系统返回空,客户端仍会在点开 localhost 链接时临时转发。"""
+    socks, uid = {}, str(os.getuid())
+    for name in ("tcp", "tcp6"):
+        try:
+            rows = Path(f"/proc/net/{name}").read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for r in rows:
+            c = r.split()
+            if c[3] == "0A" and c[7] == uid:
+                addr, port = c[1].rsplit(":", 1)
+                socks[c[9]] = (_hex_addr(addr), int(port, 16))
+    with _listen_lock:
+        for k in [k for k in _listen_memo if k not in socks]:
+            del _listen_memo[k]
+        new = {k for k in socks if k not in _listen_memo}
+        if new:  # 有新端口才去找它属于哪个进程
+            for d in Path("/proc").iterdir():
+                if not d.name.isdigit():
+                    continue
+                try:
+                    if d.stat().st_uid != os.getuid():
+                        continue
+                    hit = set()
+                    for fd in os.listdir(d / "fd"):
+                        try:
+                            t = os.readlink(d / "fd" / fd)
+                        except OSError:
+                            continue
+                        if t.startswith("socket:[") and t[8:-1] in new:
+                            hit.add(t[8:-1])
+                    info = _listener_info(int(d.name)) if hit else None
+                except OSError:
+                    continue
+                for k in hit:
+                    if info and not _listen_memo.get(k):
+                        _listen_memo[k] = {"host": socks[k][0], "port": socks[k][1], "name": info}
+            for k in new:
+                _listen_memo.setdefault(k, None)
+        found = [x for x in _listen_memo.values() if x and x["port"] != PORT]
+    out = {}
+    for x in found:  # 同一端口 v4 / v6 各监听一次:只报一条,优先 127.0.0.1
+        if x["port"] not in out or x["host"] == "127.0.0.1":
+            out[x["port"]] = x
+    return sorted(out.values(), key=lambda x: x["port"])
+
+
 def session_via(path):
     """会话是在 QQ 里开的 → "qq";本机终端里开的返回 None。"""
     origins = qqbot.origins()
@@ -1242,7 +1391,7 @@ def toggle_star(sid, ts, on):
 def _toggle_star(sid, ts, on):
     stars = [x for x in load_stars() if not (x["sid"] == sid and x["ts"] == ts)]
     if on:
-        p = find_session(sid)
+        p = find_record(sid)
         if not p:
             raise ValueError("会话不存在")
         meta, turns = cached_parse(p)
@@ -2021,6 +2170,14 @@ def watcher():
         try:
             idx = session_index()
             now = {p.stem: mt for p, mt in idx.files}
+            for p, mt in idx.files:  # 一天内动过的会话,它的支线也盯着(网页里开着支线时据此刷新)
+                if time.time() - mt > 86400:
+                    break
+                for f in (p.parent / p.stem / "subagents").glob("agent-*.jsonl"):
+                    try:
+                        now[f"{p.stem}_{f.stem[len('agent-'):]}"] = f.stat().st_mtime
+                    except OSError:
+                        pass
             changed = [sid for sid, mt in now.items() if files.get(sid) != mt] if files else []
             changed += [sid for sid in files if sid not in now]
             nk = _notes_key()
@@ -2279,6 +2436,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"ok": True})
             if u.path == "/api/cli":
                 return self._json(set_cli_prefs(self._body()))
+            if u.path == "/api/quota":  # 会启动进程去查,所以是 POST(要求同源)
+                why = self._body().get("why")
+                return self._json(quota.get({"open": quota.OPEN_AGE, "auto": quota.AUTO_AGE}.get(why), manual=why == "manual"))
             m = re.fullmatch(r"/api/sessions/([\w-]+)/info", u.path)
             if m:
                 return self._json(session_info_command(m.group(1), str(self._body().get("cmd") or "")))
@@ -2357,7 +2517,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(updater.status() or updater.check(fetch=False))
             m = re.fullmatch(r"/api/image/([\w-]+)/(\d+)", u.path)
             if m:
-                p = find_session(m.group(1))
+                p = find_record(m.group(1))
                 imgs = cached_parse(p)[0]["_images"] if p else []
                 k = int(m.group(2))
                 if k >= len(imgs):
@@ -2376,6 +2536,10 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(search(q.get("q", [""])[0], q.get("scope", ["all"])[0]))
             if u.path == "/api/terms":
                 return self._json({"terms": link_terms(term.list_sessions())})
+            if u.path == "/api/quota":
+                return self._json(quota.get())
+            if u.path == "/api/ports":  # 桌面客户端用:自动转发
+                return self._json({"ports": listening_ports()})
             if u.path == "/api/cli":
                 return self._json(cli_state())
             m = re.fullmatch(r"/api/sessions/([\w-]+)/cli", u.path)
@@ -2413,9 +2577,12 @@ class Handler(SimpleHTTPRequestHandler):
                         continue
                     if s["questions"]:
                         s["running"] = running.get(s["id"])
+                        s["forks"] = session_forks(p)
                         items.append(s)
                 return self._json({"sessions": items, "terms": terms, "now": time.time(), "qq": qqbot.info()})
             m = re.fullmatch(r"/api/session/([\w-]+)", u.path)
+            if m and FORK_RE.fullmatch(m.group(1)):
+                return self._json(self._fork(m.group(1), q.get("v", [""])[0]))
             if m:
                 p = find_session(m.group(1))
                 if not p or not cached_meta(p)["questions"]:
@@ -2443,12 +2610,32 @@ class Handler(SimpleHTTPRequestHandler):
                 changed = changed_turns(p, have, version, turns)
                 if changed is not None:  # 进行中的会话:只回变化的轮次,前端只重画这些
                     return self._json({**res, "delta": True, "count": len(turns), "turns": changed})
-                return self._json({**res, "turns": turns, "note": note})
+                return self._json({**res, "turns": turns, "note": note, "forks": session_forks(p)})
         except Exception as e:  # noqa: BLE001  本地工具,错误直接回给页面
             return self._json({"error": repr(e)}, 500)
         if u.path.startswith("/api/"):
             return self._json({"error": "not found"}, 404)
         return self._static_file(u.path, q)
+
+    def _fork(self, fid, have):
+        """支线的问答,格式同会话(只读:网页里不能接着问,要在 cc 里继续)。"""
+        found = find_fork(fid)
+        if not found:
+            return {"error": "找不到这条支线"}
+        p, f = found
+        version = f"{f.stat().st_mtime_ns}-0"
+        if have == version:
+            return {"unchanged": True, "version": version, "owner": None}
+        meta, turns = cached_parse(f)
+        main = cached_meta(p)
+        fork = next((x for x in session_forks(p) if x["id"] == fid), None)
+        meta = {**{k: v for k, v in meta.items() if k != "_images"}, "id": fid, "cwd": meta["cwd"] or main["cwd"],
+                "title": (fork or {}).get("title") or meta["title"], "fork": {"parent": p.stem, "parent_title": main["title"]}}
+        res = {"meta": meta, "version": version, "active": time.time() - f.stat().st_mtime < ACTIVE_SECONDS, "owner": None, "via": None}
+        changed = changed_turns(f, have, version, turns)
+        if changed is not None:
+            return {**res, "delta": True, "count": len(turns), "turns": changed}
+        return {**res, "turns": turns, "note": None}
 
     def _static_file(self, path, q):
         """前端文件。经 VS Code / SSH 转发访问时每个请求都要一个来回、每 KB 都慢,所以:

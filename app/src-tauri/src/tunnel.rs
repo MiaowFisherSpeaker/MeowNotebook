@@ -4,6 +4,7 @@
 use russh::client::{self, Handle};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -193,6 +194,10 @@ impl Session {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ForwardStatus {
+    /// 自动转发的(不在用户的转发表里)
+    pub auto: bool,
+    /// 自动转发:服务器上是哪个程序
+    pub name: String,
     pub local: u16,
     pub remote_host: String,
     pub remote: u16,
@@ -213,25 +218,165 @@ pub struct Tunnel {
     session: Arc<Session>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     forwards: Vec<Listening>,
+    autos: Vec<AutoForward>,
+}
+
+/// 服务器上报的一个正在监听的端口(GET /api/ports)
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemotePort {
+    pub port: u16,
+    pub host: IpAddr,
+    pub name: String,
+}
+
+/// 自动加上的转发
+struct AutoForward {
+    rule: Forward,
+    name: String,
+    active: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+    /// 点链接时临时加的:服务器没上报它也留着,直到断开
+    pinned: bool,
+    /// 连续几次没在服务器上报的列表里
+    missed: u8,
+}
+
+const AUTO_MAX: usize = 64;
+
+/// 本机这个端口上已经有程序在听(先连一下试试:macOS 上别的程序听在 0.0.0.0 时,再监听 127.0.0.1 也会成功,会抢走它的连接)
+async fn local_busy(port: u16) -> bool {
+    let hit = |ip: IpAddr| async move {
+        let c = tokio::net::TcpStream::connect((ip, port));
+        matches!(tokio::time::timeout(Duration::from_millis(300), c).await, Ok(Ok(_)))
+    };
+    let (a, b) = tokio::join!(hit([127, 0, 0, 1].into()), hit(std::net::Ipv6Addr::LOCALHOST.into()));
+    a || b
+}
+
+/// 优先用和服务器上一样的端口号;被占用(或是 1024 以下的)就让系统挑一个
+async fn bind_like(port: u16) -> Option<TcpListener> {
+    if port >= 1024 && !local_busy(port).await {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+            return Some(l);
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0)).await.ok()
+}
+
+/// 判断服务器上某个端口有没有人听(不占着 Tunnel)
+#[derive(Clone)]
+pub struct Prober(Arc<Session>);
+
+impl Prober {
+    /// 依次试 IPv4 / IPv6 回环,返回连得上的那个
+    pub async fn loopback(&self, port: u16) -> Option<IpAddr> {
+        let h = self.0.handle().await?;
+        for ip in [IpAddr::from([127, 0, 0, 1]), IpAddr::from(std::net::Ipv6Addr::LOCALHOST)] {
+            let open = h.channel_open_direct_tcpip(ip.to_string(), port as u32, "127.0.0.1", 0);
+            if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(5), open).await {
+                let _ = c.close().await;
+                return Some(ip);
+            }
+        }
+        None
+    }
 }
 
 impl Tunnel {
+    pub fn prober(&self) -> Prober {
+        Prober(self.session.clone())
+    }
+
+    /// 网页里的 localhost:port 该在本机打开哪个端口。None = 还没有对应的转发
+    pub fn local_for(&self, port: u16) -> Option<u16> {
+        let mine = || self.forwards.iter().filter(|f| f.error.is_none());
+        // 转发表里写着的本机端口,原样打开;否则把它当成服务器上的端口,找转发到它的那条
+        mine()
+            .find(|f| f.rule.local == port)
+            .or_else(|| mine().find(|f| f.rule.remote == port && is_loopback(&f.rule.remote_host)))
+            .map(|f| f.rule.local)
+            .or_else(|| self.autos.iter().find(|a| a.rule.remote == port).map(|a| a.rule.local))
+            .or_else(|| self.autos.iter().find(|a| a.rule.local == port).map(|a| a.rule.local))
+    }
+
+    /// 加一条自动转发,返回本机端口
+    pub async fn add_auto(&mut self, p: &RemotePort, pinned: bool) -> Option<u16> {
+        if let Some(a) = self.autos.iter_mut().find(|a| a.rule.remote == p.port) {
+            a.pinned |= pinned;
+            return Some(a.rule.local);
+        }
+        if self.autos.len() >= AUTO_MAX {
+            return None;
+        }
+        let l = bind_like(p.port).await?;
+        let rule = Forward { local: l.local_addr().ok()?.port(), remote_host: p.host.to_string(), remote: p.port };
+        let active = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(serve(l, rule.clone(), self.session.clone(), active.clone()));
+        let local = rule.local;
+        self.autos.push(AutoForward { rule, name: p.name.clone(), active, task, pinned, missed: 0 });
+        Some(local)
+    }
+
+    /// 按服务器上报的列表增减自动转发。用户转发表里已有的不重复加;连续两次没上报才撤(程序重启时不来回换端口)
+    pub async fn sync_auto(&mut self, ports: &[RemotePort]) {
+        self.autos.retain_mut(|a| {
+            match ports.iter().find(|p| p.port == a.rule.remote) {
+                // 监听地址变了(如从 127.0.0.1 换成 ::1):撤掉重加
+                Some(p) if p.host.to_string() != a.rule.remote_host => {
+                    a.task.abort();
+                    return false;
+                }
+                Some(p) => {
+                    a.missed = 0;
+                    a.name = p.name.clone();
+                }
+                None => a.missed = a.missed.saturating_add(1),
+            }
+            let keep = a.pinned || a.missed < 2;
+            if !keep {
+                a.task.abort();
+            }
+            keep
+        });
+        for p in ports {
+            let manual = self.forwards.iter().any(|f| f.error.is_none() && f.rule.remote == p.port && is_loopback(&f.rule.remote_host));
+            if p.port != 0 && !manual {
+                self.add_auto(p, false).await;
+            }
+        }
+    }
+
     pub fn status(&self) -> Vec<ForwardStatus> {
+        let autos = self.autos.iter().map(|a| ForwardStatus {
+            auto: true,
+            name: a.name.clone(),
+            local: a.rule.local,
+            remote_host: a.rule.remote_host.clone(),
+            remote: a.rule.remote,
+            error: None,
+            active: a.active.load(Ordering::Relaxed),
+        });
         self.forwards
             .iter()
             .map(|f| ForwardStatus {
+                auto: false,
+                name: String::new(),
                 local: f.rule.local,
                 remote_host: f.rule.remote_host.clone(),
                 remote: f.rule.remote,
                 error: f.error.clone(),
                 active: f.active.load(Ordering::Relaxed),
             })
+            .chain(autos)
             .collect()
     }
 
     pub async fn close(mut self) {
         for t in self.tasks.drain(..) {
             t.abort();
+        }
+        for a in self.autos.drain(..) {
+            a.task.abort();
         }
         let h = self.session.cur.lock().unwrap().take();
         if let Some(h) = h {
@@ -245,7 +390,14 @@ impl Drop for Tunnel {
         for t in &self.tasks {
             t.abort();
         }
+        for a in &self.autos {
+            a.task.abort();
+        }
     }
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// 登录并开始转发。required = 必须监听成功的那条(网页),它的端口被占用就整体失败;其余的失败只记在状态里。
@@ -273,7 +425,7 @@ pub async fn start(t: Target, rules: Vec<Forward>, required: usize) -> Result<Tu
             }
         }
     }
-    Ok(Tunnel { session, tasks, forwards })
+    Ok(Tunnel { session, tasks, forwards, autos: vec![] })
 }
 
 async fn serve(listener: TcpListener, rule: Forward, session: Arc<Session>, active: Arc<AtomicUsize>) {
