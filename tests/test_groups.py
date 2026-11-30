@@ -18,13 +18,19 @@ import json, os, sys, time
 cli = os.path.basename(sys.argv[0]); a = sys.argv[1:]
 stdin = sys.stdin.read()
 prompt = stdin if cli != "agy" else a[a.index("-p") + 1]
-full = prompt + (a[a.index("--system-prompt") + 1] if "--system-prompt" in a else "")
+full = prompt + "".join(a[a.index(k) + 1] for k in ("--system-prompt", "--append-system-prompt") if k in a)
 d = os.environ["FAKE_DIR"]
 open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps({"cli": cli, "args": a, "prompt": full}) + "\n")
 plan = json.load(open(os.path.join(d, "plan.json")))
-if cli == "claude" and plan.get("rec") and "CCNB_REC" in os.environ:
-    open(os.path.join(d, "rec.txt"), "w").write(os.environ["CCNB_REC"])
-    open(os.path.join(d, "mcp.json"), "w").write(open(a[a.index("--mcp-config") + 1]).read())
+if cli == "claude" and plan.get("rec") and "--mcp-config" in a:
+    m = open(a[a.index("--mcp-config") + 1]).read()
+    open(os.path.join(d, "mcp.json"), "w").write(m)
+    open(os.path.join(d, "rec.txt"), "w").write(json.loads(m)["mcpServers"]["meow"]["env"]["CCNB_REC"])
+if cli == "claude" and plan.get("edit") and "--append-system-prompt" in a:
+    open("README.md", "w").write(plan["edit"])
+    os.makedirs("groupchat", exist_ok=True)
+    open("groupchat/new.md", "w").write("新")
+open(os.path.join(d, "cwd-" + cli), "w").write(os.getcwd())
 if plan.get("sleep"): time.sleep(plan["sleep"])
 if cli in plan.get("fail", []): sys.stderr.write("boom"); sys.exit(1)
 if "主导这次攻坚" in full and "决定下一步" in full and "lead" in plan:
@@ -43,6 +49,7 @@ if cli == "claude":
         print(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t" + u, "is_error": u in plan.get("open_fail", [])}]}}))
     print(json.dumps({"type": "result", "is_error": False, "structured_output": out}))
 elif cli == "codex":
+    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}))
     for u in plan.get("open", []):
         print(json.dumps({"type": "item.completed", "item": {"type": "web_search", "action": {"type": "open_page", "url": u}}}))
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}))
@@ -381,11 +388,9 @@ class T(unittest.TestCase):
 
             def ask(op, **a):
                 return G.http_post("/api/groups/rec", {"token": tok, "op": op, "args": a})
-            self.assertFalse(ask("tainted")["tainted"])
             r = ask("read_record", kind="sessions", id="x")["text"]
             self.assertNotIn("hunter22", r)
             self.assertNotIn("sk-abc", r)
-            self.assertTrue(ask("tainted")["tainted"])  # 读过就锁网页
             self.assertEqual(seen[-1][1], str(PROJ))  # 默认只看本项目
             other = TMP / "proj3"
             other.mkdir(exist_ok=True)
@@ -402,10 +407,8 @@ class T(unittest.TestCase):
                 G.http_post("/api/groups/rec", {"token": "bad", "op": "list_records"})
             wait(g)
             with self.assertRaises(ValueError):  # 发完言令牌作废
-                ask("tainted")
-            for c in calls():
-                self.assertEqual("--mcp-config" in c["args"], c["cli"] == "claude" and "list_records" in c["prompt"])
-            self.assertFalse(any("list_records" in c["prompt"] for c in calls() if c["cli"] != "claude"))
+                ask("list_records", kind="sessions")
+            self.assertTrue(all("list_records" in c["prompt"] for c in calls()[:1]))
         finally:
             G._records = old
         self.assertTrue(G.in_scope("/a/b/c", "/a/b"))
@@ -434,6 +437,7 @@ class T(unittest.TestCase):
         wait(g)
         self.assertEqual(g.view()["deep"], "await")  # 先给群主过目
         self.assertEqual(len(calls()), 1)
+        self.assertNotIn("--permission-mode", calls()[0]["args"])  # 出计划时只读
         self.assertIn("问一", self.ai(g)[0]["text"])
         g.user_says("可以,开工")
         wait(g, 30)
@@ -449,7 +453,8 @@ class T(unittest.TestCase):
         self.assertIn("夸大", Path(rep["file"]).read_text())
         self.assertIn("OUTLINE", next(c for c in calls() if "最终交付报告" in c["prompt"])["prompt"])
         self.assertIn("报告交付了", g.msgs[-1]["text"])
-        self.assertTrue(all(m["meta"]["nosrc"] for m in g.msgs if m.get("title", "").startswith("方案")))
+        self.assertEqual({m["from"]: m["meta"]["nosrc"] for m in g.msgs if m.get("title", "").startswith("方案")},
+                         {self.p["codex"]: False, self.p["agy"]: True, self.p["claude"]: True})  # 派了要查资料的活却没动过工具
 
     def test_deep_no_idle_wait(self):
         """没人干活之前不许停下来等群主;干过活以后可以等。"""
@@ -525,16 +530,127 @@ class T(unittest.TestCase):
         wait(g)
         self.assertIn("MARK-README", calls()[0]["prompt"])
 
-    def test_no_dangerous_flags(self):
+    def test_access(self):
         g = self.mk()
         g.user_says("hi")
         wait(g)
         by = {c["cli"]: c["args"] for c in calls()}
-        self.assertEqual(by["claude"][by["claude"].index("--tools") + 1], "WebSearch,WebFetch")
-        self.assertIn("--no-session-persistence", by["claude"])
-        self.assertIn("read-only", by["codex"])
-        self.assertIn("--ephemeral", by["codex"])
-        self.assertFalse(any("dangerously" in x for a in by.values() for x in a))
+        c, x = by["claude"], by["codex"]
+        self.assertEqual(c[c.index("--permission-mode") + 1], "auto")
+        self.assertNotIn("--tools", c)
+        self.assertNotIn("--strict-mcp-config", c)
+        self.assertIn("Artifact", c)  # 往外发布的不给
+        self.assertIn("--no-session-persistence", c)
+        self.assertEqual((TMP / "cwd-claude").read_text(), str(PROJ))
+        self.assertEqual(x[x.index("-s") + 1], "workspace-write")
+        self.assertEqual(x[x.index("-C") + 1], str(PROJ / "groupchat" / "codex"))
+        self.assertNotIn("--ignore-user-config", x)
+        self.assertEqual(x[x.index("--disable") + 1], "apps")
+        self.assertIn("--ephemeral", x)
+        self.assertEqual((TMP / "cwd-agy").read_text(), str(PROJ))
+        self.assertFalse(any("dangerously" in v or "bypass" in v for a in by.values() for v in a if len(v) < 200))
+        ps = [G.save_person({"name": f"收紧{i}{k}", "cli": k, "access": i}) for i in ("read", "chat") for k in ("claude", "codex", "agy")]
+        for lv, grp in (("read", ps[:3]), ("chat", ps[3:])):
+            (TMP / "calls.jsonl").unlink()
+            G.update_group(g, {"members": [p["id"] for p in grp]})
+            g.user_says("hi")
+            wait(g)
+            by = {c["cli"]: c for c in calls()}
+            c, x = by["claude"]["args"], by["codex"]["args"]
+            self.assertNotIn("--permission-mode", c)
+            tools = c[c.index("--tools") + 1]
+            self.assertEqual("Read" in tools, lv == "read")
+            self.assertNotIn("Write", tools)
+            self.assertEqual(x[x.index("-s") + 1], "read-only")
+            self.assertEqual("shell_tool" in x, lv == "chat")
+            self.assertEqual((TMP / "cwd-agy").read_text() == str(PROJ), lv == "read")
+            self.assertEqual("--mcp-config" in c, False)  # 测试里没接记录函数
+        # 汇报不给工具
+        (TMP / "calls.jsonl").unlink()
+        G.update_group(g, {"members": [self.p["claude"]], "reporter": self.p["claude"]})
+        g.post(self.p["claude"], "内容")
+        G.make_report(g)
+        a = calls()[-1]["args"]
+        self.assertEqual(a[a.index("--tools") + 1], "")
+
+    def test_changes_and_undo(self):
+        d = TMP / "proj-undo"
+        d.mkdir()
+        (d / "README.md").write_text("原来")
+        (d / "keep.md").write_text("别动")
+        (d / ".gitignore").write_text("ignored.txt\n")
+        (d / "ignored.txt").write_text("忽略")
+        plan(edit="改坏了", claude=SAY)
+        g = self.mk(clis=("claude",), cap=1, cwd=d)
+        g.user_says("改一下")
+        wait(g)
+        self.assertFalse((d / ".git").exists())
+        m = self.ai(g)[0]
+        ops = {x["path"]: x["op"] for x in m["meta"]["change"]["files"]}
+        self.assertEqual(ops, {"README.md": "M", "groupchat/new.md": "A"})
+        self.assertIn("改坏了", G.http_post(f"/api/groups/{g.id}/diff", {"message": m["id"]})["diff"])
+        (d / "groupchat/new.md").write_text("群主后来又改过")
+        r = G.http_post(f"/api/groups/{g.id}/undo", {"message": m["id"]})
+        self.assertEqual((r["done"], r["kept"]), (["README.md"], ["groupchat/new.md"]))
+        self.assertEqual((d / "README.md").read_text(), "原来")
+        self.assertEqual((d / "groupchat/new.md").read_text(), "群主后来又改过")
+        with self.assertRaises(ValueError):
+            G.http_post(f"/api/groups/{g.id}/undo", {"message": 1})
+
+    def test_snapshot_real_git(self):
+        """项目自己是 git 仓库:快照不碰它的索引和历史。"""
+        import subprocess
+        d = TMP / "proj-git"
+        d.mkdir()
+
+        def git(*a):
+            return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", *a], cwd=d, capture_output=True, text=True, check=True).stdout
+        git("init", "-q")
+        (d / "a.txt").write_text("1")
+        git("add", "a.txt")
+        git("commit", "-qm", "x")
+        (d / "a.txt").write_text("2")
+        (d / "文 件.txt").write_text("未跟踪")
+        before = (git("status", "--porcelain"), git("rev-parse", "HEAD"), git("for-each-ref"))
+        a = G.snapshot(str(d))
+        (d / "a.txt").write_text("3")
+        (d / "文 件.txt").unlink()
+        b = G.snapshot(str(d))
+        self.assertEqual({x["path"]: x["op"] for x in G.changed_files(str(d), a, b)}, {"a.txt": "M", "文 件.txt": "D"})
+        (d / "a.txt").write_text("2")
+        (d / "文 件.txt").write_text("未跟踪")
+        self.assertEqual((git("status", "--porcelain"), git("rev-parse", "HEAD"), git("for-each-ref")), before)
+
+    def test_agy_lookup(self):
+        old, G._records = G._records, lambda op, a, root: "记录正文REC-9"
+        try:
+            plan(agy={"action": "say", "messages": ["看完了"], "lookup": [{"op": "read_record", "kind": "sessions", "id": "x", "query": "", "start": 0}]})
+            g = self.mk(clis=("agy",), cap=1)
+            g.user_says("hi")
+            wait(g)
+            c = [x for x in calls() if x["cli"] == "agy"]
+            self.assertEqual(len(c), 4)  # 最多查三轮
+            self.assertIn("REC-9", c[1]["prompt"])
+            self.assertEqual(self.ai(g)[0]["text"], "看完了")
+            self.assertEqual(self.ai(g)[0]["meta"]["reads"], 3)
+        finally:
+            G._records = old
+
+    def test_agy_formats(self):
+        sc = G.TURN_SCHEMA
+        self.assertEqual(G._pick_json('好的:\n```json\n{"action":"say","messages":["a"]}\n```', sc)["messages"], ["a"])
+        self.assertEqual(G._pick_json('{"action":"pass"}', sc)["tasks"], [])
+        self.assertIsNone(G._pick_json("没有 JSON", sc))
+        self.assertIsNone(G._pick_json('{"x":1}', sc))
+
+    def test_consensus(self):
+        A = [{"to": "Codex", "title": "t", "brief": "写", "need_sources": False}]
+        plan(lead=[{"consensus": "共识CCC"}, {"assignments": A}, {"next": "deliver"}], long="x")
+        g = self.deep(cap=20, gate=False)
+        g.user_says("目标")
+        wait(g, 30)
+        self.assertEqual(g.view()["consensus"], "共识CCC")
+        self.assertIn("共识CCC", next(c for c in calls() if "你的活:" in c["prompt"])["prompt"])
 
     def test_report(self):
         u = "https://b.com/y"

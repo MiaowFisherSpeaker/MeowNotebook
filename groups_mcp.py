@@ -1,7 +1,6 @@
-"""群聊里 Claude 用的只读记录工具(MCP,标准输入输出),由 groups.py 按次启动。
+"""群聊里 Claude、Codex 用的只读记录工具(MCP,标准输入输出),由 groups.py 按次启动。
 
 只是个转发:真正的读取和范围限制都在网站进程里,凭一次性令牌(环境变量 CCNB_REC)。
-参数 hook:Claude 的 PreToolUse 钩子——这次发言读过记录之后就不许再打开网页,免得网页里的恶意指令诱导它把内容带出去。
 """
 import json
 import os
@@ -33,16 +32,6 @@ def ask(op, args):
         return json.load(e)
 
 
-def hook():
-    try:
-        bad = ask("tainted", {}).get("tainted", True)
-    except Exception:  # noqa: BLE001  问不到就当读过
-        bad = True
-    if bad:
-        print("这次发言已经读过群主的记录,不能再打开网页。要看网页就留到下一次发言,或请 Codex 看。", file=sys.stderr)
-        sys.exit(2)
-
-
 def main():
     for line in sys.stdin:
         try:
@@ -68,4 +57,4 @@ def main():
 
 
 if __name__ == "__main__":
-    hook() if sys.argv[1:] == ["hook"] else main()
+    main()
