@@ -2669,6 +2669,8 @@ function route() {
     if (location.hash === imgv.under) return;  // 关掉图片回到原页:不重新加载,阅读位置不变
   }
   curHash = location.hash;
+  if (/^#\/g(\/|$)/.test(curHash)) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); detachTerm(); }
+  if (window.groupsRoute?.(curHash)) return;  // 群聊(groups.js)
   const t = location.hash.match(/^#\/t\/([\w-]+)/);  // 旧链接:终端名 → 对应会话
   if (t) {
     const term = tv.terms.find(x => x.name === t[1]);
@@ -2737,10 +2739,12 @@ function connectLive() {
       live.ok = true; netState(true);
       loadTerms(); loadSessions(); loadSession(false, true); reportFocus();  // 服务器可能刚重启过,不记得选中的会话
       loadDrafts(); if (cm.sid) loadQueue(cm.sid);
+      window.groupsHello?.();
       return;
     }
     if (ev.terms) onTerms(ev.terms);
     if (ev.changed) onChanged(ev.changed);
+    if (ev.group || ev.groups) window.groupsEvent?.(ev);
     if (ev.queue && ev.queue.sid === cm.sid) { cm.queue = ev.queue.items; renderComposer(); }
     if (ev.drafts) loadDrafts();
   };

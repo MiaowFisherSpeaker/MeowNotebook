@@ -257,7 +257,7 @@ _state_lock = threading.Lock()
 RUNNING = {}  # pid → openid:正在处理 QQ 消息的 cc 进程(网页据此知道会话被 QQ 占用)
 _bot = None
 _queues = {}  # openid → threading.Lock:同一个人的消息一条条处理
-_hooks = {"owner": lambda sid: None, "link": lambda sid: ""}
+_hooks = {"owner": lambda sid: None, "link": lambda sid: "", "group": None}
 
 
 def load_state():
@@ -359,7 +359,8 @@ def _note_last(openid, msg_id, arrived):
 
 
 HELP = ("在 QQ 里直接和 cc 对话(回复可能要几十秒)。命令:\n"
-        "/new [目录]  开一个新会话(默认目录见配置)\n/where  当前会话和网页链接\n/stop  打断正在运行的回答\n/help  本说明")
+        "/new [目录]  开一个新会话(默认目录见配置)\n/where  当前会话和网页链接\n/stop  打断正在运行的回答\n"
+        "/g 内容  传话给群聊(说清是哪个群;只发 /g 列出所有群)\n/help  本说明")
 
 
 def handle_message(d):
@@ -406,6 +407,16 @@ def handle_message(d):
         update_state(f)
         return reply(f"好的,下一条消息开始新会话(目录 {cwd})。")
     lock = _queues.setdefault(openid, threading.Lock())
+    grp = _hooks["group"]
+    if grp and text:  # 群聊:先补发没发出去的汇报,再看这条是不是给群的指令(不进 cc 会话)
+        try:
+            grp.qq_flush(openid, msg_id, arrived)
+            if grp.qq_hint(text) and grp.qq_command(text, openid, msg_id, arrived, reply):
+                return
+        except Exception as e:  # noqa: BLE001  群聊出错不影响正常对话
+            log("群指令出错:", repr(e))
+            if re.match(r"/(g|群)(\s|$)", text):
+                return reply("群指令出错了,到网页上看看。")
     with lock:  # 前一条还没回完就排队
         _run_cc(openid, msg_id, text, cfg, reply)
 
@@ -459,6 +470,18 @@ def can_send(openid=None):
     return max(cands, key=lambda x: x[1]["ts"]) if cands else None
 
 
+def deliver(openid, msg_id, arrived, text):
+    """群聊汇报:回复指定的那条消息,发不出去就抛异常。QQ 拒收网址时,去掉网址再发一次。"""
+    if not _bot or not _bot.connected:
+        raise RuntimeError("QQ 机器人没有连接")
+    try:
+        _reply_all(openid, msg_id, text, arrived, strict=True)
+    except RuntimeError as e:
+        if "40054010" not in str(e) and "URL" not in str(e):
+            raise
+        _reply_all(openid, msg_id, re.sub(r"https?://\S+", "[链接见网页]", text), arrived, strict=True)
+
+
 def send_text(text):
     """借用户最近一条消息的回复机会,把文字发回 QQ。"""
     if not _bot or not _bot.connected:
@@ -492,13 +515,13 @@ def allow(openid):
     update_state(lambda st: st.pop("_pending", None))
 
 
-def start(owner=None, link=None):
+def start(owner=None, link=None, group=None):
     """服务器启动时调用:有配置就在后台连上 QQ。owner(sid) → 占用这个会话的地方(网页终端等)或 None。"""
     global _bot
     cfg = load_config()
     if not cfg or _bot:
         return
-    _hooks.update({k: v for k, v in (("owner", owner), ("link", link)) if v})
+    _hooks.update({k: v for k, v in (("owner", owner), ("link", link), ("group", group)) if v})
     _bot = Bot(cfg, handle_message)
     threading.Thread(target=_bot.run, daemon=True).start()
 

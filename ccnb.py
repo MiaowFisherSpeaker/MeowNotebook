@@ -43,6 +43,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import ProxyHandler, build_opener
 
+import groups
 import qqbot
 import quota
 import term
@@ -2490,6 +2491,10 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("总结还没生成完")
                 qqbot.send_text(f"✦ 总结\n\n{f.read_text(encoding='utf-8').strip()}")
                 return self._json({"ok": True, "to": "QQ"})
+            if u.path.startswith("/api/groups"):  # 群聊
+                res = groups.http_post(u.path, self._body())
+                if res is not None:
+                    return self._json(res)
         except Exception as e:  # noqa: BLE001
             return self._json({"error": str(e)}, 400)
         return self._json({"error": "not found"}, 404)
@@ -2532,6 +2537,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._raw_file(q.get("path", [""])[0], q.get("dl", ["0"])[0] == "1")
             if u.path == "/api/file":
                 return self._local_image(q.get("path", [""])[0], q.get("cwd", [""])[0])
+            if u.path.startswith("/api/groups"):  # 群聊
+                res = groups.http_get(u.path, q)
+                return self._json(res or {"error": "not found"}, 200 if res else 404)
             if u.path == "/api/search":
                 return self._json(search(q.get("q", [""])[0], q.get("scope", ["all"])[0]))
             if u.path == "/api/terms":
@@ -2748,6 +2756,19 @@ def prewarm(n=8, delay=1.5):
         time.sleep(0.05)  # 让出 GIL,别挡着同时到来的请求
 
 
+def project_cwds():
+    """有过会话的目录(群聊选项目用)。"""
+    out = set()
+    for p in all_session_files():
+        try:
+            cwd = cached_meta(p).get("cwd")
+        except OSError:
+            continue
+        if cwd and os.path.isdir(cwd):
+            out.add(cwd)
+    return out
+
+
 def cmd_serve(_):
     NOTES.mkdir(parents=True, exist_ok=True)
     ThreadingHTTPServer.daemon_threads = True
@@ -2758,7 +2779,8 @@ def cmd_serve(_):
     VERSION_INFO.update(updater.current())
     updater.on_change(lambda st: _publish({"update": st}))
     threading.Thread(target=updater.loop, daemon=True).start()
-    qqbot.start(owner=qq_owner, link=lambda sid: url(sid))  # 有 data/qqbot.json 才会连 QQ
+    groups.start(publish=_publish, projects=project_cwds, qq_send=qqbot.deliver, qq_text=qqbot.send_text)
+    qqbot.start(owner=qq_owner, link=lambda sid: url(sid), group=groups)  # 有 data/qqbot.json 才会连 QQ
     print(f"MeowNotebook: {url()}  (读取 {PROJECTS})", flush=True)
     srv.serve_forever()
 
