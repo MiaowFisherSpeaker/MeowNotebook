@@ -96,7 +96,7 @@ class T(unittest.TestCase):
         g.user_says("开始")
         wait(g)
         self.assertEqual(len(self.ai(g)), 5)
-        self.assertIn("聊满 5 条", g.msgs[-1]["text"])
+        self.assertIn("发言 5 次", g.msgs[-1]["text"])
         g.user_says("继续")
         wait(g)
         self.assertEqual(len(self.ai(g)), 10)
@@ -190,12 +190,92 @@ class T(unittest.TestCase):
         self.assertEqual(len(calls()), 3)
         self.assertIn("到上限", g.msgs[-1]["text"])
 
-    def test_tasks(self):
-        g = self.mk(tasks=[{"title": "查许可", "owner": self.p["claude"]}, {"title": "别人的", "owner": self.p["codex"]}])
-        t1, t2 = (t["id"] for t in g.d["tasks"])
-        g._apply_tasks(G.person(self.p["claude"]), [{"id": t1, "status": "review", "result": "好了"}, {"id": t2, "status": "review", "result": "x"},
-                                                    {"id": t1, "status": "done"}])
-        self.assertEqual([t["status"] for t in g.d["tasks"]], ["review", "todo"])  # 不能替别人交,不能自己验收
+    def test_turns_not_bubbles(self):
+        """上限数的是发言次数,一次发言几条消息都只算一次;0 = 不限,由每日上限兜底。"""
+        plan(claude={"action": "say", "messages": ["1", "2", "3"]}, codex={"action": "say", "messages": ["a", "b"]})
+        g = self.mk(clis=("claude", "codex"), cap=2)
+        g.user_says("hi")
+        wait(g)
+        self.assertEqual((g.ai_count, len(self.ai(g))), (2, 5))
+        self.assertEqual([bool(m.get("meta")) for m in self.ai(g)].count(True), 2)
+        G.update_group(g, {"cap": 0, "daily": 30})
+        g.user_says("放开聊")
+        wait(g, 30)
+        self.assertIn("到上限", g.msgs[-1]["text"])
+        self.assertGreater(g.ai_count, 20)
+
+    def test_tasks_flexible(self):
+        g = self.mk(tasks=[{"title": "查许可", "owner": self.p["codex"]}])
+        c, x, y = (G.person(self.p[k]) for k in ("claude", "codex", "agy"))
+        t = g.d["tasks"][0]["id"]
+
+        def st():
+            return g.d["tasks"][0]["status"]
+        U = {"op": "update", "id": t, "title": "", "owner": "", "status": "", "note": ""}
+        g._apply_tasks(y, [{**U, "status": "done"}])  # 不是自己的,不能动
+        self.assertEqual(st(), "todo")
+        g._apply_tasks(x, [{**U, "status": "done", "note": "查完了"}])  # 自己的,但不能自己宣布完成
+        self.assertEqual((st(), g.d["tasks"][0]["result"]), ("review", "查完了"))
+        g._apply_tasks(x, [{**U, "status": "dropped"}])
+        self.assertEqual(st(), "review")
+        g._apply_tasks(c, [{**U, "title": "只查 Zenodo 的许可", "owner": "@gemini", "status": "doing"},
+                           {**U, "op": "add", "title": "新任务", "owner": "Codex"}, {**U, "op": "add", "title": "新任务"}])
+        self.assertEqual([(q["title"], q["owner"], q["status"]) for q in g.d["tasks"]],
+                         [("只查 Zenodo 的许可", y["id"], "doing"), ("新任务", x["id"], "todo")])  # 跟进人随便改;重名不重复加
+        self.assertIn("Claude 更新任务", g.msgs[-1]["text"])
+        g._apply_tasks(c, [{**U, "status": "done"}])
+        self.assertEqual(st(), "done")
+        g._apply_tasks(c, [{**U, "status": "doing"}])  # 做完的可以重开
+        G.update_group(g, {"accept": "me"})
+        g._apply_tasks(c, [{**U, "status": "done"}])
+        self.assertEqual(st(), "review")  # 设成要我验收
+        g.user_task({"op": "edit", "id": t, "status": "done"})
+        g._apply_tasks(c, [{**U, "status": "doing", "title": "乱改"}])
+        self.assertEqual((st(), g.d["tasks"][0]["title"]), ("done", "只查 Zenodo 的许可"))  # 群主定的谁都不能动
+        g.user_task({"op": "edit", "id": t, "status": "todo"})
+        g._apply_tasks(c, [{**U, "status": "doing"}])
+        self.assertEqual(st(), "doing")
+        self.assertGreater(len(g.d["tasks"][0]["log"]), 5)
+        G.update_group(g, {"lead": self.p["agy"]})
+        self.assertEqual(G.lead_of(g.d)["id"], self.p["agy"])
+
+    def test_follow_up(self):
+        """任务没完:跟进人被叫起来跟进,两次没人动就停;没有任务就不跟进。"""
+        g = self.mk(tasks=[{"title": "没完的事"}])
+        g.user_says("hi")
+        wait(g)
+        f = [c for c in calls() if "你来跟进" in c["prompt"]]
+        self.assertEqual([c["cli"] for c in f], ["claude", "claude"])
+        self.assertIn("还有 1 个任务没完", g.msgs[-1]["text"])
+        (TMP / "calls.jsonl").unlink()
+        g.user_task({"op": "edit", "id": g.d["tasks"][0]["id"], "status": "blocked"})  # 卡住的不反复催
+        g.user_says("hi")
+        wait(g)
+        self.assertFalse([c for c in calls() if "你来跟进" in c["prompt"]])
+
+    def test_schema_gemini_safe(self):
+        """Gemini 不接受空的枚举值。"""
+        def walk(x):
+            if isinstance(x, dict):
+                self.assertNotIn("", x.get("enum", []) if isinstance(x.get("enum"), list) else [])
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+        walk([G.TURN_SCHEMA, G.REPORT_SCHEMA, G.DRAFT_SCHEMA, G.ROUTE_SCHEMA])
+
+    def test_old_group(self):
+        """上一版建的群(没有新字段)照常能用。"""
+        g = self.mk(clis=("claude",), tasks=[{"title": "旧任务"}])
+        for k in ("minutes", "accept", "lead"):
+            g.d.pop(k, None)
+        for t in g.d["tasks"]:
+            t.pop("log", None)
+        g.user_says("hi")
+        wait(g)
+        v = g.view()
+        self.assertEqual((v["minutes"], v["lead_now"]), (10, self.p["claude"]))
 
     def test_files(self):
         for bad in ("../outside.txt", "link.txt", ".env", "/etc/hostname", "nope.md"):

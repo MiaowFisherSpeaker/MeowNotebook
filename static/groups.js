@@ -5,7 +5,9 @@ const G = s => $(s, $('#groups'));
 const gPerson = id => gp.ov?.people.find(p => p.id === id);
 const gCli = id => gp.ov?.clis.find(c => c.id === id);
 const gProj = cwd => cwd.startsWith('/home/') ? '~/' + cwd.split('/').slice(3).join('/') : cwd;
-const G_STATUS = { todo: '待办', doing: '进行中', review: '待验收', done: '完成' };
+const G_STATUS = { todo: '待办', doing: '进行中', blocked: '卡住', review: '待验收', done: '完成', dropped: '不做了' };
+const G_OPEN = ['todo', 'doing', 'blocked', 'review'];
+const gSecs = s => s < 60 ? s + ' 秒' : Math.round(s / 60) + ' 分钟';
 const G_SCOPE = { group: '仅本群', project: '本项目', all: '所有群' };
 
 // 群消息里有网上来的内容:净化之后再去掉会自动向外发请求的东西(图片、外部样式)和表单
@@ -149,8 +151,9 @@ function gRenderHead() {
   gSet(G('#g-ops'), (d.running ? '<button data-op="pause" class="danger">暂停</button>' : '<button data-op="run" title="不说话,让他们接着聊">接着聊</button>') +
     `<button data-op="report" ${d.running || d.reporting || !d.count ? 'disabled' : ''}>${d.reporting ? '写汇报中…' : '汇报'}</button>` +
     '<button data-op="settings">设置</button><button data-op="side" class="g-side-btn">详情</button>');
-  gSet(G('#g-state'), d.running ? (p ? `${gAvatar(p, '', 'sm')} ${esc(p.name)} 正在想…` : '在聊') + ` · 这一轮 ${d.ai_count}/${d.cap} 条`
-    : d.reporting ? '正在写汇报…' : `在休息 · 你说一句就开始,最多自动聊 ${d.cap} 条`);
+  gSet(G('#g-state'), d.running ? (p ? `${gAvatar(p, '', 'sm')} ${esc(p.name)} 正在想(可能在查资料)…` : '在聊') + ` · 这一轮发言 ${d.ai_count}/${d.cap || '不限'} 次`
+    : d.reporting ? '正在写汇报…' : `在休息 · 你说一句就开始,最多自动发言 ${d.cap || '不限'} 次`);
+  if (document.activeElement !== G('#g-cap')) G('#g-cap').value = d.cap;
 }
 function gCard(m, prev) {
   if (m.from === 'system' && m.kind !== 'report') return `<div class="g-sys">${esc(m.text)}</div>`;
@@ -161,7 +164,7 @@ function gCard(m, prev) {
   const report = m.kind === 'report';
   const qq = report && state.qq?.enabled ? `<button class="link" data-qq="${m.id}" ${state.qq.can_send ? '' : 'disabled title="QQ 只允许在你给机器人发消息后 60 分钟内回复"'}>发到 QQ</button>` : '';
   return `<div class="g-msg${me ? ' me' : ''}${cont ? ' cont' : ''}${report ? ' report' : ''}" data-id="${m.id}">${me ? '' : gAvatar(p, name)}
-    <div class="g-body">${cont ? '' : `<div class="g-who">${esc(name)}${p && !me && gCli(p.cli)?.label !== p.name ? `<i>${esc(gCli(p.cli)?.label || '')}</i>` : ''}${m.via ? `<i>${esc(m.via)}</i>` : ''}${report ? '<i class="rp">汇报</i>' : ''}<time>${fmtTime(m.ts)}</time></div>`}
+    <div class="g-body">${cont ? '' : `<div class="g-who">${esc(name)}${p && !me && gCli(p.cli)?.label !== p.name ? `<i>${esc(gCli(p.cli)?.label || '')}</i>` : ''}${m.via ? `<i>${esc(m.via)}</i>` : ''}${report ? '<i class="rp">汇报</i>' : ''}<time>${fmtTime(m.ts)}${m.meta ? ` · ${m.meta.steps ? `查了 ${m.meta.steps} 次 · ` : ''}${gSecs(m.meta.secs)}` : ''}</time></div>`}
       ${q ? `<div class="g-quote">${esc((q.from === 'user' ? '你' : gPerson(q.from)?.name || '') + ':' + q.text.slice(0, 80))}</div>` : ''}
       <div class="g-bubble md">${gMD(m.text)}</div>${links ? `<div class="g-links">${links}</div>` : ''}
       <div class="g-act"><button class="link" data-reply="${m.id}">回复</button>${qq}</div></div></div>`;
@@ -180,19 +183,21 @@ function gRenderMsgs() {
 }
 function gRenderSide() {
   const d = gp.d;
-  const n = { members: d.members.length, tasks: d.tasks.length, memory: d.memories.length };
+  const n = { members: d.members.length, tasks: d.tasks.filter(t => G_OPEN.includes(t.status)).length, memory: d.memories.length };
   gSet(G('#g-tabs'), [['members', '成员'], ['tasks', '任务'], ['memory', '记忆']].map(([k, t]) =>
     `<button data-gtab="${k}" class="${gp.tab === k ? 'on' : ''}">${t} ${n[k] || ''}</button>`).join(''));
   const el = G('#g-pane');
   if (el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;  // 正在填,别打断
   if (gp.tab === 'members') gSet(el, (d.goal ? `<div class="g-note"><b>目标</b>${esc(d.goal)}</div>` : '') + (d.notes ? `<div class="g-note"><b>群公告</b>${esc(d.notes)}</div>` : '') +
-    d.members.map(id => { const p = gPerson(id); return p ? `<div class="g-mem">${gAvatar(p)}<div><b>${esc(p.name)}</b><i>${esc(gCli(p.cli)?.label)}${p.model ? ' · ' + esc(p.model) : ''}</i>
+    d.members.map(id => { const p = gPerson(id); return p ? `<div class="g-mem">${gAvatar(p)}<div><b>${esc(p.name)}</b><i>${esc(gCli(p.cli)?.label)}${p.model ? ' · ' + esc(p.model) : ''}${d.lead_now === id ? ' · 跟进人' : ''}</i>
       <p>${p.persona ? esc(p.persona) : '<span class="muted">没有人设,自由发挥</span>'}</p></div><button class="link" data-person="${id}">编辑</button></div>` : ''; }).join('') +
     '<button data-op="settings" class="wide">加人 / 移出</button>');
-  else if (gp.tab === 'tasks') gSet(el, d.tasks.map(t => `<div class="g-task ${t.status}" data-task="${t.id}"><div class="r"><b>${esc(t.title)}</b><button class="link" data-tdel="${t.id}" title="删除">✕</button></div>
+  else if (gp.tab === 'tasks') gSet(el, `<p class="muted">不用先定死:在群里说就行,${esc(gPerson(d.lead_now)?.name || '跟进人')}会跟进、增改任务。你定为完成 / 不做的,他们不能再改。</p>` +
+    [...d.tasks.filter(t => G_OPEN.includes(t.status)), ...d.tasks.filter(t => !G_OPEN.includes(t.status)).reverse()].map(t => `<div class="g-task ${t.status}" data-task="${t.id}"><div class="r"><b data-ttitle="${t.id}" title="点一下改标题">${esc(t.title)}</b>${t.locked ? '<i title="你定的,成员不能改">🔒</i>' : ''}<button class="link" data-tdel="${t.id}" title="删除">✕</button></div>
       <div class="r"><select data-towner="${t.id}"><option value="">没定</option>${d.members.map(id => `<option value="${id}" ${t.owner === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select>
       <select data-tstatus="${t.id}">${Object.entries(G_STATUS).map(([k, v]) => `<option value="${k}" ${t.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-      ${t.result ? `<p>${esc(t.result)}</p>` : ''}${t.status === 'review' ? `<div class="r"><button data-tok="${t.id}" class="primary">通过</button><button data-tback="${t.id}">退回</button></div>` : ''}</div>`).join('') +
+      ${t.result ? `<p>${esc(t.result)}</p>` : ''}${t.status === 'review' ? `<div class="r"><button data-tok="${t.id}" class="primary">通过</button><button data-tback="${t.id}">退回</button></div>` : ''}
+      ${t.log?.length ? `<details><summary>${t.log.length} 次变动</summary>${[...t.log].reverse().map(l => `<div>${fmtTime(l.ts)} ${esc(l.by === 'user' ? '你' : gPerson(l.by)?.name || '')} ${esc(l.text)}</div>`).join('')}</details>` : ''}</div>`).join('') +
     `<form class="g-add" id="g-task-add"><input maxlength="200" placeholder="新任务,回车添加"></form>
      <form class="g-add" id="g-task-ai"><input maxlength="500" placeholder="一句话,让 AI 拆任务(先出草稿)"></form>`);
   else gSet(el, '<p class="muted">成员自己记的。默认只有记下它的群能用;放开要你批准。</p>' + (d.memories.map(m => `<div class="g-memo${m.wants ? ' wants' : ''}"><div class="r"><b>${esc(gPerson(m.person)?.name || '')}</b>
@@ -216,17 +221,24 @@ $('#groups').addEventListener('click', async e => {
   if ((x = b('[data-person]'))) return gEditPerson(gPerson(x.dataset.person));
   if ((x = b('[data-reply]'))) return gSetReply(+x.dataset.reply);
   if ((x = b('[data-qq]'))) { x.disabled = true; if (await gPost(`/${gp.id}/qq`, { message: +x.dataset.qq })) toast('已发到 QQ'); x.disabled = false; return; }
-  if ((x = b('[data-tdel]'))) return gTasks(ts => ts.filter(q => q.id !== x.dataset.tdel));
-  if ((x = b('[data-tok]'))) return gTasks(ts => ts.map(q => q.id === x.dataset.tok ? { ...q, status: 'done' } : q));
-  if ((x = b('[data-tback]'))) return gTasks(ts => ts.map(q => q.id === x.dataset.tback ? { ...q, status: 'doing' } : q));
+  if ((x = b('[data-tdel]'))) { if (confirm('删除这个任务?')) gTask({ op: 'delete', id: x.dataset.tdel }); return; }
+  if ((x = b('[data-tok]'))) return gTask({ op: 'edit', id: x.dataset.tok, status: 'done' });
+  if ((x = b('[data-tback]'))) return gTask({ op: 'edit', id: x.dataset.tback, status: 'doing' });
+  if ((x = b('[data-ttitle]'))) { const v = prompt('改任务标题', gp.d.tasks.find(q => q.id === x.dataset.ttitle)?.title); if (v?.trim()) gTask({ op: 'edit', id: x.dataset.ttitle, title: v }); return; }
+  if (b('#g-usage')) {
+    const v = prompt('所有群合计每天最多调用几次(1~5000)', gp.ov?.daily_total);
+    if (v && await gPost('/settings', { daily_total: +v })) gLoadOverview();
+    return;
+  }
   if ((x = b('[data-mdel]'))) { if (confirm('删除这条记忆?')) gMemo({ id: x.dataset.mdel, op: 'delete' }); return; }
   if ((x = b('[data-mok]'))) return gMemo({ id: x.dataset.mok, op: 'scope', scope: x.dataset.scope });
   if ((x = b('[data-mno]'))) return gMemo({ id: x.dataset.mno, op: 'deny' });
 });
 $('#groups').addEventListener('change', e => {
   const s = e.target, v = s.value;
-  if (s.dataset.towner) { s.blur(); gTasks(ts => ts.map(q => q.id === s.dataset.towner ? { ...q, owner: v || null } : q)); }
-  if (s.dataset.tstatus) { s.blur(); gTasks(ts => ts.map(q => q.id === s.dataset.tstatus ? { ...q, status: v } : q)); }
+  if (s.dataset.towner) { s.blur(); gTask({ op: 'edit', id: s.dataset.towner, owner: v || null }); }
+  if (s.dataset.tstatus) { s.blur(); gTask({ op: 'edit', id: s.dataset.tstatus, status: v }); }
+  if (s.id === 'g-cap') { s.blur(); gPost(`/${gp.id}/update`, { cap: v === '' ? 12 : +v }).then(r => { if (r) { toast(+v ? `改成每轮最多发言 ${v} 次` : '改成不限次数(每日上限仍有效)', 2500); gLoad(); } }); }
   if (s.dataset.mscope) { s.blur(); gMemo({ id: s.dataset.mscope, op: 'scope', scope: v }); }
 });
 $('#groups').addEventListener('submit', async e => {
@@ -234,10 +246,10 @@ $('#groups').addEventListener('submit', async e => {
   const inp = $('input', e.target), v = inp.value.trim();
   if (!v) return;
   inp.value = ''; inp.blur();
-  if (e.target.id === 'g-task-add') gTasks(ts => [...ts, { title: v }]);
+  if (e.target.id === 'g-task-add') gTask({ op: 'add', title: v });
   if (e.target.id === 'g-task-ai' && await gPost('/draft', { kind: 'tasks', group: gp.id, hint: v })) toast('AI 在起草,好了会出现在左上角');
 });
-async function gTasks(fn) { if (await gPost(`/${gp.id}/update`, { tasks: fn(gp.d.tasks) })) gLoad(); }
+async function gTask(b) { if (await gPost(`/${gp.id}/task`, b)) gLoad(); }
 async function gMemo(b) { if (await gPost('/memory', b)) gLoad(); }
 async function gOp(op) {
   if (op === 'new') return gNewGroup();
@@ -347,12 +359,21 @@ function gSettings() {
   const d = gp.d;
   const f = gDialog('群设置', `<label>群名<input name="name" maxlength="40" value="${esc(d.name)}"></label><label>目标<textarea name="goal" rows="3">${esc(d.goal)}</textarea></label>
     <label>群公告(成员每次都看得到)<textarea name="notes" rows="2">${esc(d.notes)}</textarea></label><label>成员</label>${gPick(d.members)}
-    <div class="g-two"><label>你说话后最多自动聊几条<input name="cap" type="number" min="1" max="100" value="${d.cap}"></label><label>本群每天最多调用<input name="daily" type="number" min="1" max="400" value="${d.daily}"></label></div>
+    <div class="g-presets">场景:<button type="button" data-preset="12,120,10">闲聊</button><button type="button" data-preset="40,300,20">深入讨论</button><button type="button" data-preset="0,800,45">长任务</button></div>
+    <div class="g-two"><label>每轮最多发言几次(0 = 不限)<input name="cap" type="number" min="0" max="1000" value="${d.cap}"></label><label>本群每天最多调用<input name="daily" type="number" min="1" max="5000" value="${d.daily}"></label>
+      <label>单次发言最长(分钟)<input name="minutes" type="number" min="1" max="120" value="${d.minutes}"></label>
+      <label>任务完成<select name="accept"><option value="lead">跟进人可以直接标完成</option><option value="me" ${d.accept === 'me' ? 'selected' : ''}>都要我验收</option></select></label></div>
+    <p class="muted">一次发言 = 一次命令行调用,里面可以搜索、打开网页很多次,最后发 1~3 条消息。</p>
+    <label>跟进人(盯任务进度,随时改任务)<select name="lead"><option value="">自动(Claude)</option>${d.members.map(id => `<option value="${id}" ${d.lead === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
     <label>汇报人<select name="reporter"><option value="">自动(Gemini)</option>${d.members.map(id => `<option value="${id}" ${d.reporter === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
     <label>给成员看的项目文件(一行一个,相对项目目录;只读,内容会发给各家模型)<textarea name="files" rows="2" placeholder="README.md">${esc(d.files.join('\n'))}</textarea></label>
     <div class="btns"><button type="button" class="danger" id="g-del">删除群</button><span class="sp"></span><button class="primary">保存</button></div>`,
-  f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value,
+  f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value, minutes: f.minutes.value, accept: f.accept.value, lead: f.lead.value || null,
     reporter: f.reporter.value || null, files: f.files.value.split('\n').map(x => x.trim()).filter(Boolean) }));
+  f.addEventListener('click', e => {
+    const x = e.target.closest('[data-preset]'); if (!x) return;
+    [f.cap.value, f.daily.value, f.minutes.value] = x.dataset.preset.split(',');
+  });
   $('#g-del', f).addEventListener('click', async () => {
     if (!confirm(`删除群「${d.name}」?聊天记录会移到 data/groups/.trash。`)) return;
     if (await gPost(`/${d.id}/delete`, {})) { gClose(); location.hash = '#/g'; gLoadOverview(); }
