@@ -60,11 +60,12 @@ const dots = n => `{\\overset{\\raisebox{-0.1em}{$\\smash{${Array(n).fill('.').j
 const TEX_MACROS = { '\\dddot': dots(3), '\\ddddot': dots(4) };
 const fixTex = tex => /\\begin\{/.test(tex) ? tex : tex.replace(/(?<!\\)&/g, '\\&');
 
+const decodeURIMaybe = t => { try { return decodeURIComponent(t); } catch { return t; } };
 let mdCwd = '';  // 解析 Markdown 中相对路径图片用的目录(当前会话的 cwd)
 function localImgs(html) {
   return html.replace(/<img([^>]*?) src="([^"]+)"/g, (m, pre, src) => {
     if (/^(https?:|data:|blob:|\/api\/)/.test(src)) return m;
-    const path = src.replace(/&amp;/g, '&');
+    const path = decodeURIMaybe(unesc(src));  // marked 会把空格、中文转成 %XX,这里还原,免得编码两次
     return `<img${pre} loading="lazy" src="/api/file?path=${encodeURIComponent(path)}&cwd=${encodeURIComponent(mdCwd)}"`;
   });
 }
@@ -107,11 +108,39 @@ function pathHref(raw) {
   const hasSlash = t.includes('/');
   if (!(FILE_EXT.test(t) || (hasSlash && /^(~|\.{1,2})?\//.test(t) && !t.endsWith('/')))) return null;
   if (!hasSlash && !FILE_EXT.test(t)) return null;
+  return fileHref(t, line);
+}
+function fileHref(t, line) {
   const abs = /^[\/~]/.test(t) ? t : (mdCwd ? mdCwd.replace(/\/$/, '') + '/' : '') + t.replace(/^\.\//, '');
   return '#/f/' + encodeURIComponent(abs) + (line ? '@' + line : '');
 }
+// Markdown 链接 [名字](路径) 指向本机文件时(Codex 习惯这样给文件:</home/x/我的 报告.pdf>、/x/a.py:12、a.md#L10、file:///…),
+// 同样打开只读预览;不处理的话浏览器会当成本站网址,跳到一个没有样式的首页
+function localLink(raw) {
+  let t = raw.trim(), line = null;
+  if (!t || /^([#?]|\/\/|\/api\/|www\.)/i.test(t)) return null;
+  if (/^file:\/\//i.test(t)) t = t.replace(/^file:\/\/(localhost(?=\/))?/i, '');
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[^\/:]*\.\w+:\d+(?:[-:]\d+)?$/.test(t)) return null;  // http:、mailto: 等;a.py:12 不是协议
+  const hm = t.match(/#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i);
+  if (hm) { t = t.slice(0, hm.index); line = hm[1]; }
+  else t = t.replace(/#[^\/.]*$/, '');  // 文档里的小节锚点
+  const lm = !line && t.match(/^(.*?):(\d+)(?:[-:]\d+)?$/);
+  if (lm) { t = lm[1]; line = lm[2]; }
+  t = decodeURIMaybe(t);
+  return t ? fileHref(t, line) : null;
+}
+DOMPurify.addHook('beforeSanitizeAttributes', n => {  // 在清洗之前换掉:file:// 会被清洗掉
+  if (n.nodeName !== 'A' || !n.hasAttribute('href')) return;
+  const raw = n.getAttribute('href'), href = localLink(raw);
+  if (!href) return;
+  n.setAttribute('href', href);
+  n.setAttribute('data-href', raw);  // 复制为 Markdown 时还原
+  n.classList.add('fpath');
+  if (!n.title) n.title = '打开只读预览';
+});
 function linkPaths(html) {
-  return html.replace(/(?<!<pre>)<code>([^<]{2,300})<\/code>/g, (m, body) => {
+  return html.replace(/<a\b[\s\S]*?<\/a>|(?<!<pre>)<code>([^<]{2,300})<\/code>/g, (m, body) => {
+    if (body === undefined) return m;  // 已经在链接里的不再套一层
     const href = pathHref(unesc(body));
     return href ? `<a class="fpath" href="${href}" title="打开只读预览"><code>${body}</code></a>` : m;
   });
@@ -213,7 +242,7 @@ function toMD(n, ctx = {}) {
     case 'em': case 'i': return mdWrap(kids(), '*');
     case 'del': case 's': return mdWrap(kids(), '~~');
     case 'a': {
-      const href = n.getAttribute('href') || '';
+      const href = n.dataset.href || n.getAttribute('href') || '';
       return !href || href.startsWith('#') || n.querySelector('img') ? kids() : `[${kids()}](${href})`;
     }
     case 'img': {
