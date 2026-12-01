@@ -40,6 +40,7 @@ elif "这一步你是审稿人" in full: out = {"problems": plan.get("problems",
 elif "最终交付报告" in full: out = {"title": "标题", "report": plan["long"] + (" 改过" if "审稿意见" in full else "")}
 elif "你的活:" in full: out = {"content": cli + " 的方案 " + plan.get("work", ""), "tasks": [], "remember": []}
 elif '"report"' in full and "替群聊" in full: out = {"report": plan.get("report", "汇报正文")}
+elif "收尾单" in full and "替群聊" in full: out = plan.get("brief", {"conclusions": [], "decisions": [], "unfinished": ["没"]})
 elif "传话员" in full: out = plan["route"]
 elif "起草" in full: out = plan["draft"]
 else: out = dict({"action": "pass", "messages": [], "reply_to": 0, "remember": [], "tasks": []}, **plan.get(cli, {}))
@@ -508,6 +509,52 @@ class T(unittest.TestCase):
         self.assertTrue([m for m in g.msgs if "没交上来" in m["text"]])
         rep = next(m for m in g.msgs if m.get("kind") == "report")
         self.assertIn("由 Claude 代写", rep["text"])
+
+    def test_outputs(self):
+        A = [{"to": "Codex", "title": "写", "brief": "写", "need_sources": False, "output": "PPT 文字"}]
+        plan(lead=[{"assignments": A}, {"assignments": A}, {"next": "wait", "questions": ["q"], "outputs": [
+            {"id": "", "title": "PPT 文字", "summary": "三页", "from_message": 0, "file": "", "attach": ["README.md"], "edits": [{"find": "codex 的方案", "replace": "定稿"}], "final": True},
+            {"id": "", "title": "越界", "summary": "", "from_message": 0, "file": "link.txt", "attach": [], "edits": [], "final": True}]}], long="x", work="W")
+        g = self.deep(cap=20, gate=False)
+        g.user_says("目标")
+        wait(g, 30)
+        o, = g.view()["outputs"]
+        self.assertEqual((o["final"], len(o["vers"]), o["files"]), (True, 2, [str(PROJ / "README.md")]))  # 同样的内容不另存一版;改字才有第 2 版
+        self.assertTrue(Path(o["vers"][-1]["file"]).read_text().startswith("定稿"))
+        self.assertTrue([m for m in g.msgs if "没登记上" in m["text"]])  # 指到项目外的文件不收
+        self.assertTrue([c for c in calls() if "产出(群主看到的成果)" in c["prompt"]])
+        self.assertIn("没", " ".join(g.view()["brief"]["unfinished"]) + "没")
+        with self.assertRaises(ValueError):
+            g.output_op({"title": "x", "file": ".env"}, "user")
+        g.output_op({"id": o["id"], "edits": [{"find": "不存在的原文", "replace": ""}], "final": True}, "user")
+        self.assertFalse(g.d["outputs"][0]["final"])  # 没改到就不算定稿
+        self.assertIn("没找到", g.msgs[-1]["text"])
+        self.assertEqual(G.http_post(f"/api/groups/{g.id}/output", {"op": "read", "id": o["id"], "ver": 1})["ver"], 1)
+        m = next(m for m in g.msgs if m.get("title") == "写")
+        self.assertEqual(g.output_op({"title": "另一份", "from_message": m["id"]}, "user")["by"], self.p["codex"])
+        g.drop_output(next(x["id"] for x in g.d["outputs"] if x["title"] == "另一份"))
+        g.drop_output(o["id"])
+        self.assertEqual(g.d["outputs"], [])
+
+    def test_brief_when_lead_dies(self):
+        """跟进人额度用完,也要留下收尾单和已交的产出;模型全失败就由程序写。"""
+        A = [{"to": "Codex", "title": "写", "brief": "写", "need_sources": False, "output": "甲"}]
+        for fail, by in ((["claude"], "Codex"), (["claude", "codex"], "程序")):
+            plan(lead=[{"assignments": A}], long="x", brief={"conclusions": ["结论一"], "decisions": [{"question": "选哪个", "default": "甲"}], "unfinished": []})
+            g = self.deep(cap=20, gate=False)
+            g.d["deep"] = "go"
+            m = g.post(self.p["codex"], "成果", kind="work", title="写")
+            g.put_output(self.p["codex"], title="甲", text="成果", src=m["id"])
+            g.d["tasks"] = [{"id": "t1", "title": "剩下的", "owner": None, "status": "todo", "result": ""}]
+            plan(lead=[{}], long="x", fail=[*fail, "agy"], brief={"conclusions": ["结论一"], "decisions": [], "unfinished": []})
+            g.user_says("继续")
+            wait(g, 30)
+            b = g.view()["brief"]
+            self.assertIn("没能接着主导", b["why"])
+            self.assertEqual(b["by"], by)
+            self.assertIn("结论一" if by == "Codex" else "剩下的", json.dumps(b, ensure_ascii=False))
+            self.assertEqual(len(g.d["outputs"]), 1)
+            self.assertGreater(g.summary()["out_ts"], 0)
 
     def test_old_group(self):
         """上一版建的群(没有新字段)照常能用。"""

@@ -1,6 +1,6 @@
 // 群聊:和会话完全分开的一页(#/g、#/g/<群>)。左边按项目列群,中间聊天,右边成员 / 任务 / 记忆。
 const gp = { on: false, id: null, ov: null, d: null, tab: localGet('g-tab', 'members'), reply: 0, loading: false, again: false, cards: new Map(),
-  folded: new Set(JSON.parse(localGet('g-folded', '[]'))), drafts: {}, read: JSON.parse(localGet('g-read', '{}')), ovTimer: null };
+  view: {}, texts: new Map(), seenOut: JSON.parse(localGet('g-out', '{}')), folded: new Set(JSON.parse(localGet('g-folded', '[]'))), drafts: {}, read: JSON.parse(localGet('g-read', '{}')), ovTimer: null };
 const G = s => $(s, $('#groups'));
 const gPerson = id => gp.ov?.people.find(p => p.id === id);
 const gCli = id => gp.ov?.clis.find(c => c.id === id);
@@ -126,7 +126,44 @@ function gRender() {
   if (!gp.id) { document.title = '群聊 · MeowNotebook'; return; }
   if (!d || !gp.ov) return;
   document.title = d.name + ' · 群聊';
-  gRenderHead(); gRenderMsgs(); gRenderSide();
+  gRenderHead(); gRenderMsgs(); gRenderOut(); gRenderSide();
+}
+// 产出页:群主要的东西都在这里,不用翻讨论。攻坚群有产出就默认打开它
+const gOutNew = g => g.out_ts > (gp.seenOut[g.id] || 0);
+function gRenderOut() {
+  const d = gp.d, b = d.brief, outs = d.outputs || [], has = !!(b || outs.length);
+  const view = gp.view[gp.id] || (d.mode === 'deep' && has ? 'out' : 'chat');
+  const nav = G('#g-view'), el = G('#g-out'), on = view === 'out';
+  nav.hidden = !(has || d.mode === 'deep');
+  const showOut = on && !nav.hidden;
+  G('#g-chat').classList.toggle('show-out', showOut);
+  el.hidden = !showOut;
+  gSet(nav, `<button data-gview="out" class="${showOut ? 'on' : ''}">产出 ${outs.length || ''}</button><button data-gview="chat" class="${showOut ? '' : 'on'}">讨论过程</button>`);
+  if (showOut && !document.hidden && gOutNew(d)) { gp.seenOut[gp.id] = d.out_ts; localSet('g-out', JSON.stringify(gp.seenOut)); }
+  if (!showOut) return;
+  const ul = (t, a) => a?.length ? `<h4>${t}</h4><ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  const who = id => id === 'user' ? '你' : gPerson(id)?.name || '';
+  const sorted = [...outs].sort((x, y) => y.final - x.final || y.ts - x.ts);
+  const stale = b && d.messages.some(m => m.id > b.upto && m.from !== 'system');
+  gSet(el, `<section class="g-brief"><div class="r"><b>收尾单</b>${b ? `<i>${fmtTime(b.ts)} · ${esc(b.by)} 整理</i>` : ''}<button class="link" data-op="brief" ${d.running || d.reporting ? 'disabled' : ''}>${d.reporting ? '整理中…' : b ? '重新整理' : '整理一份'}</button></div>` +
+    (b ? (stale ? '<p class="muted">这之后又有新讨论,停下来会自动更新。</p>' : '') + (b.why ? `<p class="muted">停在:${esc(b.why)}</p>` : '') + ul('结论', b.conclusions) +
+      (b.decisions?.length ? `<h4>等你决定(在下面回一句就行)</h4><ol>${b.decisions.map(x => `<li>${esc(x.question)}${x.default ? `<br><span class="muted">不回复的话:${esc(x.default)}</span>` : ''}</li>`).join('')}</ol>` : '') + ul('没做完 / 没核实', b.unfinished)
+      : '<p class="muted">还没有。他们停下来时会自动写。</p>') + '</section>' +
+    (sorted.map(o => {
+      const key = o.id + '/' + o.vers.length, open = gp.texts.get(key);
+      return `<article class="g-output" data-out="${o.id}"><div class="r"><b>${esc(o.title)}</b><span class="badge ${o.final ? 'ok' : 'wait'}">${o.final ? '定稿' : '草稿'}</span>
+        <i>${o.vers.length ? `第 ${o.vers.length} 版 · ` : ''}${esc(who(o.by))} · ${fmtTime(o.ts)}</i></div>${o.summary ? `<p>${esc(o.summary)}</p>` : ''}
+        <div class="r ops">${o.vers.length ? `<button class="primary" data-oread="${o.id}">${open !== undefined ? '收起' : '看正文'}</button><button data-ocopy="${o.id}">复制</button><button data-osave="${o.id}">下载 .md</button><a class="btn" href="#/f/${encodeURIComponent(o.vers.at(-1).file)}">打开文件</a>` : ''}
+        ${o.src ? `<button class="link" data-osrc="${o.src}">看出处</button>` : ''}<button class="link" data-ofinal="${o.id}">${o.final ? '改回草稿' : '标为定稿'}</button><button class="link" data-odrop="${o.id}">移除</button></div>
+        ${o.files.length ? `<div class="g-ofiles">${o.files.map(f => `<a href="#/f/${encodeURIComponent(f)}" title="${esc(f)}">${/\.(png|jpe?g|webp|gif)$/i.test(f) ? `<img loading="lazy" alt="" src="/api/file?path=${encodeURIComponent(f)}&cwd=${encodeURIComponent(d.cwd)}">` : ''}<span>${esc(f.split('/').pop())}</span></a>`).join('')}</div>` : ''}
+        ${open !== undefined ? `<div class="md g-otext">${gMD(open)}</div>` : ''}</article>`;
+    }).join('') || '<div class="hint sm">还没有产出。在讨论里点某条消息下面的「设为产出」也能加。</div>'));
+}
+async function gOutText(id) {
+  const o = gp.d.outputs.find(x => x.id === id), key = id + '/' + o.vers.length;
+  if (gp.texts.has(key)) return gp.texts.get(key);
+  const r = await gPost(`/${gp.id}/output`, { op: 'read', id });
+  return r ? r.text : null;
 }
 function gRenderList() {
   const ov = gp.ov;
@@ -141,7 +178,7 @@ function gRenderList() {
       <span class="pn"><span class="pp">${esc(name.slice(0, cut))}</span>${esc(name.slice(cut))}</span>
       <button class="proj-new" data-new="${esc(cwd)}" title="在这个项目里建群">new</button><span class="cnt">${gs.length}</span></div><div class="proj-list">` +
       gs.map(g => `<a class="g-item${g.id === gp.id ? ' on' : ''}" href="#/g/${g.id}">
-        <div class="t"><span>${esc(g.name)}</span>${g.running ? '<span class="badge busy">在聊</span>' : ''}${g.review ? `<span class="badge wait">${g.review} 待验收</span>` : ''}${gUnread(g) && g.count && g.id !== gp.id ? '<span class="g-dot"></span>' : ''}</div>
+        <div class="t"><span>${esc(g.name)}</span>${g.running ? '<span class="badge busy">在聊</span>' : ''}${gOutNew(g) && g.id !== gp.id ? '<span class="badge ok">有新产出</span>' : ''}${g.review ? `<span class="badge wait">${g.review} 待验收</span>` : ''}${gUnread(g) && g.count && g.id !== gp.id ? '<span class="g-dot"></span>' : ''}</div>
         <div class="m">${g.last ? esc(g.last.from + ':' + g.last.text) : '还没有消息'}</div></a>`).join('') + '</div>';
   }).join('');
   gSet(G('#g-list'), (drafts ? `<div class="g-drafts">${drafts}</div>` : '') + (list || '<div class="hint sm">还没有群。点上面的"建群"开一个。</div>'));
@@ -171,7 +208,7 @@ function gCard(m, prev) {
     <div class="g-body">${cont ? '' : `<div class="g-who">${esc(name)}${p && !me && gCli(p.cli)?.label !== p.name ? `<i>${esc(gCli(p.cli)?.label || '')}</i>` : ''}${m.via ? `<i>${esc(m.via)}</i>` : ''}${report ? `<i class="rp">${m.title ? '报告' : '汇报'}</i>` : ''}${m.title ? `<i class="rp">${esc(m.title)}</i>` : ''}${m.meta?.change ? `<button class="link" data-diff="${m.id}">改了 ${m.meta.change.files.length} 个文件</button>` : ''}${m.meta?.nosrc ? '<i class="bad" title="派活时要求查资料,但这次没有任何搜索或打开网页">没查资料</i>' : ''}<time>${fmtTime(m.ts)}${m.meta ? ` · ${m.meta.reads ? `看了记录 ${m.meta.reads} 次 · ` : ''}${m.meta.steps ? `查了 ${m.meta.steps} 次 · ` : ''}${m.meta.model ? esc(m.meta.model + (m.meta.effort ? ' ' + m.meta.effort : '')) + ' · ' : ''}${gSecs(m.meta.secs)}` : ''}</time></div>`}
       ${q ? `<div class="g-quote">${esc((q.from === 'user' ? '你' : gPerson(q.from)?.name || '') + ':' + q.text.slice(0, 80))}</div>` : ''}
       <div class="g-bubble md${m.text.length > 1500 && !report ? ' fold' : ''}">${gMD(m.text)}</div>${m.text.length > 1500 && !report ? '<button class="link" data-unfold>展开 / 收起</button>' : ''}${m.file ? `<a class="btn g-file" href="#/f/${encodeURIComponent(m.file)}">打开报告文件</a>` : ''}${links ? `<div class="g-links">${links}</div>` : ''}
-      <div class="g-act"><button class="link" data-reply="${m.id}">回复</button>${qq}</div></div></div>`;
+      <div class="g-act"><button class="link" data-reply="${m.id}">回复</button>${me ? '' : `<button class="link" data-mkout="${m.id}">设为产出</button>`}${qq}</div></div></div>`;
 }
 function gRenderMsgs() {
   const box = G('#g-msgs'), ms = gp.d.messages;
@@ -222,6 +259,27 @@ $('#groups').addEventListener('click', async e => {
   }
   if ((x = b('[data-draft]'))) return gOpenDraft(x.dataset.draft);
   if ((x = b('[data-gtab]'))) { gp.tab = x.dataset.gtab; localSet('g-tab', gp.tab); return gRenderSide(); }
+  if ((x = b('[data-gview]'))) { gp.view[gp.id] = x.dataset.gview; gRenderOut(); if (x.dataset.gview === 'chat') G('#g-msgs').scrollTop = 1e9; return; }
+  if ((x = b('[data-oread]'))) {
+    const id = x.dataset.oread, o = gp.d.outputs.find(q => q.id === id), key = id + '/' + o.vers.length;
+    if (gp.texts.has(key)) gp.texts.delete(key); else { const t = await gOutText(id); if (t !== null) gp.texts.set(key, t); }
+    return gRenderOut();
+  }
+  if ((x = b('[data-ocopy]'))) { const t = await gOutText(x.dataset.ocopy); if (t !== null) { try { await navigator.clipboard.writeText(t); toast('已复制全文'); } catch { toast('浏览器不让复制,用「看正文」手动选', 3000); } } return; }
+  if ((x = b('[data-osave]'))) {
+    const o = gp.d.outputs.find(q => q.id === x.dataset.osave), t = await gOutText(o.id);
+    if (t === null) return;
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([t], { type: 'text/markdown' })); a.download = o.title.replace(/[\\/:*?"<>|]/g, '_') + '.md'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000); return;
+  }
+  if ((x = b('[data-ofinal]'))) { const o = gp.d.outputs.find(q => q.id === x.dataset.ofinal); if (await gPost(`/${gp.id}/output`, { id: o.id, final: !o.final })) gLoad(); return; }
+  if ((x = b('[data-odrop]'))) { if (confirm('从产出里移除?文件会留着。') && await gPost(`/${gp.id}/output`, { op: 'drop', id: x.dataset.odrop })) gLoad(); return; }
+  if ((x = b('[data-osrc]'))) { gp.view[gp.id] = 'chat'; gRenderOut(); $(`#g-msgs [data-id="${x.dataset.osrc}"]`)?.scrollIntoView({ block: 'center' }); return; }
+  if ((x = b('[data-mkout]'))) {
+    const m = gp.d.messages.find(q => q.id === +x.dataset.mkout), t = prompt('这份产出叫什么', m?.title || '');
+    if (t?.trim() && await gPost(`/${gp.id}/output`, { title: t, from_message: +x.dataset.mkout })) { toast('已放进「产出」'); gLoad(); }
+    return;
+  }
   if ((x = b('[data-person]'))) return gEditPerson(gPerson(x.dataset.person));
   if ((x = b('[data-diff]'))) return gDiff(+x.dataset.diff);
   if ((x = b('[data-unfold]'))) return x.previousElementSibling.classList.toggle('fold');
