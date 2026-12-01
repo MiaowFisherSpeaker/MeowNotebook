@@ -9,6 +9,7 @@ const G_STATUS = { todo: '待办', doing: '进行中', blocked: '卡住', review
 const G_REC = { off: '不给看', project: '本项目的', all: '所有项目的' };
 const G_ACC = { auto: 'auto:用自己的全部能力', read: '只读', chat: '只聊天和上网' };
 const G_OPEN = ['todo', 'doing', 'blocked', 'review'];
+const gTok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : Math.round(n / 1e3) + 'k';
 const gSecs = s => s < 60 ? s + ' 秒' : Math.round(s / 60) + ' 分钟';
 const G_SCOPE = { group: '仅本群', project: '本项目', all: '所有群' };
 
@@ -186,7 +187,7 @@ function gRenderList() {
 }
 function gRenderHead() {
   const d = gp.d, p = d.thinking && gPerson(d.thinking);
-  gSet(G('#g-title'), `<b>${esc(d.name)}</b><small title="${esc(d.cwd)}">${esc(gProj(d.cwd))} · 今天 ${d.calls}/${d.daily} 次</small>`);
+  gSet(G('#g-title'), `<b>${esc(d.name)}</b><small title="${esc(d.cwd)}">${esc(gProj(d.cwd))} · 今天 ${d.calls}/${d.daily} 次${Object.entries(d.spend || {}).map(([c, x]) => `<span title="折成新输入 token 的用量(缓存读 ×0.1,缓存写 ×1.25 / ×2,输出 ×5),只用来比较;包括失败的调用"> · ${esc(gCli(c)?.label || c)} 折 ${gTok(x.spent)}(${x.calls} 次)</span>`).join('')}</small>`);
   gSet(G('#g-ops'), (d.running ? '<button data-op="pause" class="danger">暂停</button>' : (d.mode === 'deep' && d.deep === 'await' ? '<button data-op="run" class="primary">按计划开工</button>' : `<button data-op="run" title="不说话,让他们接着来">${d.mode === 'deep' && d.deep === 'new' ? '让跟进人出计划' : '接着聊'}</button>`)) +
     `<button data-op="report" ${d.running || d.reporting || !d.count ? 'disabled' : ''}>${d.reporting ? '写汇报中…' : '汇报'}</button>` +
     (d.count && !d.ended ? '<button data-op="end" class="danger" title="马上停掉,封存这次聊天,下一句开始新话题">终止</button>' : '') +
@@ -205,7 +206,7 @@ function gCard(m, prev) {
   const report = m.kind === 'report';
   const qq = report && state.qq?.enabled ? `<button class="link" data-qq="${m.id}" ${state.qq.can_send ? '' : 'disabled title="QQ 只允许在你给机器人发消息后 60 分钟内回复"'}>发到 QQ</button>` : '';
   return `<div class="g-msg${me ? ' me' : ''}${cont ? ' cont' : ''}${report ? ' report' : ''}" data-id="${m.id}">${me ? '' : gAvatar(p, name)}
-    <div class="g-body">${cont ? '' : `<div class="g-who">${esc(name)}${p && !me && gCli(p.cli)?.label !== p.name ? `<i>${esc(gCli(p.cli)?.label || '')}</i>` : ''}${m.via ? `<i>${esc(m.via)}</i>` : ''}${report ? `<i class="rp">${m.title ? '报告' : '汇报'}</i>` : ''}${m.title ? `<i class="rp">${esc(m.title)}</i>` : ''}${m.meta?.change ? `<button class="link" data-diff="${m.id}">改了 ${m.meta.change.files.length} 个文件</button>` : ''}${m.meta?.nosrc ? '<i class="bad" title="派活时要求查资料,但这次没有任何搜索或打开网页">没查资料</i>' : ''}<time>${fmtTime(m.ts)}${m.meta ? ` · ${m.meta.reads ? `看了记录 ${m.meta.reads} 次 · ` : ''}${m.meta.steps ? `查了 ${m.meta.steps} 次 · ` : ''}${m.meta.model ? esc(m.meta.model + (m.meta.effort ? ' ' + m.meta.effort : '')) + ' · ' : ''}${gSecs(m.meta.secs)}` : ''}</time></div>`}
+    <div class="g-body">${cont ? '' : `<div class="g-who">${esc(name)}${p && !me && gCli(p.cli)?.label !== p.name ? `<i>${esc(gCli(p.cli)?.label || '')}</i>` : ''}${m.via ? `<i>${esc(m.via)}</i>` : ''}${report ? `<i class="rp">${m.title ? '报告' : '汇报'}</i>` : ''}${m.title ? `<i class="rp">${esc(m.title)}</i>` : ''}${m.meta?.change ? `<button class="link" data-diff="${m.id}">改了 ${m.meta.change.files.length} 个文件</button>` : ''}${m.meta?.nosrc ? '<i class="bad" title="派活时要求查资料,但这次没有任何搜索或打开网页">没查资料</i>' : ''}<time>${fmtTime(m.ts)}${m.meta ? ` · ${m.meta.reads ? `看了记录 ${m.meta.reads} 次 · ` : ''}${m.meta.steps ? `查了 ${m.meta.steps} 次 · ` : ''}${m.meta.model ? esc(m.meta.model + (m.meta.effort ? ' ' + m.meta.effort : '')) + ' · ' : ''}${gSecs(m.meta.secs)}${m.meta.spent ? ` · 折 ${gTok(m.meta.spent)}` : ''}` : ''}</time></div>`}
       ${q ? `<div class="g-quote">${esc((q.from === 'user' ? '你' : gPerson(q.from)?.name || '') + ':' + q.text.slice(0, 80))}</div>` : ''}
       <div class="g-bubble md${m.text.length > 1500 && !report ? ' fold' : ''}">${gMD(m.text)}</div>${m.text.length > 1500 && !report ? '<button class="link" data-unfold>展开 / 收起</button>' : ''}${m.file ? `<a class="btn g-file" href="#/f/${encodeURIComponent(m.file)}">打开报告文件</a>` : ''}${links ? `<div class="g-links">${links}</div>` : ''}
       <div class="g-act"><button class="link" data-reply="${m.id}">回复</button>${me ? '' : `<button class="link" data-mkout="${m.id}">设为产出</button>`}${qq}</div></div></div>`;
@@ -429,6 +430,7 @@ function gSettings() {
     <div class="g-presets">场景:<button type="button" data-preset="12,120,10">闲聊</button><button type="button" data-preset="40,300,20">深入讨论</button><button type="button" data-preset="0,800,45">长任务</button></div>
     <div class="g-two"><label>每轮最多发言几次(0 = 不限)<input name="cap" type="number" min="0" max="1000" value="${d.cap}"></label><label>本群每天最多调用<input name="daily" type="number" min="1" max="5000" value="${d.daily}"></label>
       <label>单次发言最长(分钟)<input name="minutes" type="number" min="1" max="120" value="${d.minutes}"></label>
+      <label>攻坚:每轮 Claude 最多调用几次(0 = 不限)<input name="claude_cap" type="number" min="0" max="500" value="${d.claude_cap}"></label><label>攻坚:每轮 Claude 最多亲自干几份活<input name="lead_jobs" type="number" min="0" max="100" value="${d.lead_jobs}"></label>
       <label>任务完成<select name="accept"><option value="lead">跟进人可以直接标完成</option><option value="me" ${d.accept === 'me' ? 'selected' : ''}>都要我验收</option></select></label></div>
     <p class="muted">一次发言 = 一次命令行调用,里面可以搜索、打开网页很多次,最后发 1~3 条消息。</p>
     <label>跟进人(盯任务进度,随时改任务)<select name="lead"><option value="">自动(Claude)</option>${d.members.map(id => `<option value="${id}" ${d.lead === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
@@ -438,7 +440,7 @@ function gSettings() {
     <p class="muted">查到的原文会发给对应模型的厂商(Anthropic / OpenAI / Google)。权限设成“只聊”的人物查不了。</p>
     <label>给成员看的项目文件(一行一个,相对项目目录;只读,内容会发给各家模型)<textarea name="files" rows="2" placeholder="README.md">${esc(d.files.join('\n'))}</textarea></label>
     <div class="btns"><button type="button" class="danger" id="g-del">删除群</button><span class="sp"></span><button class="primary">保存</button></div>`,
-  f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value, minutes: f.minutes.value, accept: f.accept.value, records: f.records.value, consensus: f.consensus.value, gate: !!f.gate.value, ...(f.mode.value !== d.mode ? { mode: f.mode.value } : {}), lead: f.lead.value || null,
+  f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value, minutes: f.minutes.value, claude_cap: f.claude_cap.value, lead_jobs: f.lead_jobs.value, accept: f.accept.value, records: f.records.value, consensus: f.consensus.value, gate: !!f.gate.value, ...(f.mode.value !== d.mode ? { mode: f.mode.value } : {}), lead: f.lead.value || null,
     reporter: f.reporter.value || null, files: f.files.value.split('\n').map(x => x.trim()).filter(Boolean) }));
   f.addEventListener('click', e => {
     const x = e.target.closest('[data-preset]'); if (!x) return;

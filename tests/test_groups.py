@@ -48,14 +48,15 @@ if cli == "claude":
     for u in plan.get("open", []):
         print(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t" + u, "name": "WebFetch", "input": {"url": u}}]}}))
         print(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t" + u, "is_error": u in plan.get("open_fail", [])}]}}))
-    print(json.dumps({"type": "result", "is_error": False, "structured_output": out}))
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": out, "modelUsage": {"m": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 1000, "cacheCreationInputTokens": 50, "cacheCreationEphemeral1hInputTokens": 50}}}))
 elif cli == "codex":
     print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}))
     for u in plan.get("open", []):
         print(json.dumps({"type": "item.completed", "item": {"type": "web_search", "action": {"type": "open_page", "url": u}}}))
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 2}}))
 else:
-    print(json.dumps({"status": "SUCCESS", "response": json.dumps(out), "structured_output": out}))
+    print(json.dumps({"status": "SUCCESS", "response": json.dumps(out), "structured_output": out, "usage": {"input_tokens": 30, "output_tokens": 1}}))
 ''')
 FAKE.chmod(0o755)
 for n in ("claude", "codex", "agy"):
@@ -509,6 +510,65 @@ class T(unittest.TestCase):
         self.assertTrue([m for m in g.msgs if "没交上来" in m["text"]])
         rep = next(m for m in g.msgs if m.get("kind") == "report")
         self.assertIn("由 Claude 代写", rep["text"])
+
+    def test_spend(self):
+        G.SPEND.unlink(missing_ok=True)
+        plan(claude=SAY, codex=SAY, agy=SAY)
+        g = self.mk(cap=3)
+        g.user_says("hi")
+        wait(g)
+        m = next(m for m in g.msgs if m["from"] == self.p["claude"])
+        self.assertEqual(m["meta"]["spent"], 10 + 100 + 100 + 100)
+        sp = g.view()["spend"]
+        self.assertEqual([sp[c]["spent"] for c in ("claude", "codex", "agy")], [310 * sp["claude"]["calls"], 74 * sp["codex"]["calls"], 35 * sp["agy"]["calls"]])
+
+    def test_lead_does_less(self):
+        """Claude 当跟进人:派活那步只读、不上网;亲自干的活有限额,多的改派 Codex;调用次数有上限;额度用完不重试。"""
+        J = [{"to": "Claude", "title": f"活{i}", "brief": "写", "need_sources": False} for i in range(3)]
+        plan(lead=[{}, {"assignments": J}], long="x")
+        g = self.deep(cap=0, gate=False)
+        G.update_group(g, {"claude_cap": 4})
+        g.user_says("目标")
+        wait(g, 30)
+        ws = [c for c in calls() if "你的活:" in c["prompt"]]
+        mine = [c for c in ws if c["cli"] == "claude"]
+        self.assertEqual(len(mine), 1)
+        self.assertGreater(len([c for c in ws if c["cli"] == "codex"]), 1)
+        self.assertTrue([m for m in g.msgs if "(改派)" in m.get("title", "")])
+        self.assertEqual(len([c for c in calls() if c["cli"] == "claude"]), 4)
+        self.assertTrue([m for m in g.msgs if "用完了" in m["text"]])
+        self.assertIn("最后一次", [c for c in calls() if "看看群主最近说的话" in c["prompt"]][-1]["prompt"])
+        for c in calls():
+            if c["cli"] == "claude" and c not in mine and "收尾单" not in c["prompt"]:
+                self.assertNotIn("--permission-mode", c["args"])
+                self.assertEqual(c["args"][c["args"].index("--tools") + 1], G.CLAUDE_LEAN)
+        self.assertIn("--permission-mode", mine[0]["args"])  # 真派给它的活还是全部能力
+        self.assertTrue(g.view()["brief"])
+
+    def test_deep_context(self):
+        g = self.deep()
+        a, c = self.p["claude"], self.p["codex"]
+        g.post("user", "群主原话")
+        old = g.post(c, "早的 " + "甲" * 3000 + " OLDTAIL", kind="work", title="早")
+        g.post(a, "裁定一", kind="work")
+        new = g.post(c, "新的 " + "乙" * 2000 + " NEWTAIL", kind="work", title="新")
+        g.post(a, "裁定二", kind="work")
+        last = g.post(c, "最新 " + "丙" * 2000 + " LASTTAIL", kind="work", title="最新")
+        lead, w = G.person(a), G.person(self.p["agy"])
+        t = G.build_turn(lead, g, "决定下一步")
+        self.assertIn("LASTTAIL", t)
+        self.assertNotIn("NEWTAIL", t)
+        self.assertIn("群主原话", t)
+        t = G.build_turn(w, g, "你的活:互审\n挑刺")  # 没点编号:给上一批
+        self.assertIn("NEWTAIL", t)
+        self.assertNotIn("OLDTAIL", t)
+        t = G.build_turn(w, g, f"你的活:互审\n看 #{old['id']}")
+        self.assertIn("OLDTAIL", t)
+        self.assertNotIn("NEWTAIL", t)
+        for _ in range(40):
+            g.post(c, "长" * 9000, kind="work", title="很长")
+        for p in (lead, w):
+            self.assertLess(len(G.build_turn(p, g, "你的活:x" if p is w else "决定")), 45000)
 
     def test_outputs(self):
         A = [{"to": "Codex", "title": "写", "brief": "写", "need_sources": False, "output": "PPT 文字"}]
