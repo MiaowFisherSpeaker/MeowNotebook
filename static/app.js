@@ -2641,6 +2641,15 @@ document.addEventListener('click', e => {
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
 }, true);
+// 桌面客户端:opener 插件在 window 上拦下 _blank 链接去调原生接口,网站页面没有这个权限,点了就没反应。抢在它前面用 window.open,由客户端交给系统浏览器
+if (new URLSearchParams(location.search).get('shell') === 'desktop') document.addEventListener('click', e => {
+  if (e.defaultPrevented || e.button !== 0) return;
+  const a = e.target.closest?.('a[href]');
+  if (!a || a.hasAttribute('download') || !/^(https?|mailto):$/.test(a.protocol)) return;
+  if (a.target !== '_blank' && !e.ctrlKey && !e.shiftKey) return;
+  e.preventDefault();
+  window.open(a.href, '_blank', 'noopener');
+});
 function initSide() {
   document.body.classList.toggle('side-hidden', narrow.matches && /^#\/(s|f|stars|summary)\b/.test(location.hash));
   renderZones();

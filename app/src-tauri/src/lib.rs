@@ -664,7 +664,8 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_opener::init())
+        // 不要它注入的点击脚本:它拦下 _blank 链接去调原生接口,网站页面没有权限,点了没反应;交给下面的 on_new_window
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(|app| {
             let handle = app.handle().clone();
             let config = load_config(&handle);
