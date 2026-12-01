@@ -147,7 +147,7 @@ function gRenderOut() {
   const stale = b && d.messages.some(m => m.id > b.upto && m.from !== 'system');
   gSet(el, `<section class="g-brief"><div class="r"><b>收尾单</b>${b ? `<i>${fmtTime(b.ts)} · ${esc(b.by)} 整理</i>` : ''}<button class="link" data-op="brief" ${d.running || d.reporting ? 'disabled' : ''}>${d.reporting ? '整理中…' : b ? '重新整理' : '整理一份'}</button></div>` +
     (b ? (stale ? '<p class="muted">这之后又有新讨论,停下来会自动更新。</p>' : '') + (b.why ? `<p class="muted">停在:${esc(b.why)}</p>` : '') + ul('结论', b.conclusions) +
-      (b.decisions?.length ? `<h4>等你决定(在下面回一句就行)</h4><ol>${b.decisions.map(x => `<li>${esc(x.question)}${x.default ? `<br><span class="muted">不回复的话:${esc(x.default)}</span>` : ''}</li>`).join('')}</ol>` : '') + ul('没做完 / 没核实', b.unfinished)
+      (b.decisions?.length ? `<h4>等你决定(在下面回一句就行)</h4><ol>${b.decisions.map(x => `<li>${esc(x.question)}${x.default ? `<br><span class="muted">群里建议:${esc(x.default)}</span>` : ''}</li>`).join('')}</ol>` : '') + ul('没做完 / 没核实', b.unfinished)
       : '<p class="muted">还没有。他们停下来时会自动写。</p>') + '</section>' +
     (sorted.map(o => {
       const key = o.id + '/' + o.vers.length, open = gp.texts.get(key);
