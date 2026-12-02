@@ -2158,6 +2158,7 @@ function svgSplit(art, code, text) {
   });
 }
 
+let pdfPreview = null;
 async function openFile(path, line) {
   state.sid = null; state.data = null; state.version = null;
   detachTerm();
@@ -2167,7 +2168,10 @@ async function openFile(path, line) {
   $('#empty').hidden = true; $('#view').hidden = false;
   $('#view').classList.remove('stars', 'summary'); $('#view').classList.add('file'); $('#star-link').classList.remove('on'); $('#sum-link').classList.remove('on');
   renderSessions();
+  const original = $('#f-raw'), download = $('#f-dl');
+  original.hidden = download.hidden = !!r.error;
   if (r.error) {
+    fs.file = null;
     $('#title').textContent = path.split('/').pop(); $('#sub').innerHTML = `<span>${esc(path)}</span>`;
     $('#article').innerHTML = `<div class="hint">${esc(r.error)}</div>`; renderMap([]); return;
   }
@@ -2180,7 +2184,7 @@ async function openFile(path, line) {
   $('#title').textContent = r.name;
   document.title = r.name + ' · MeowNotebook';
   $('#sub').innerHTML = `<span>${esc(r.path)}</span><span>${fmtSize(r.size)}</span><span>${fmtTime(r.mtime)}</span><span>只读</span>`;
-  $('#f-raw').href = raw; $('#f-dl').href = raw + '&dl=1';
+  original.href = raw; download.href = raw + '&dl=1';
   const art = $('#article');
   mdCwd = dirname(r.path);
   if (r.kind === 'markdown' && !line) {  // 带行号的链接指向源码行,显示源码
@@ -2208,7 +2212,14 @@ async function openFile(path, line) {
   } else if (r.kind === 'image') {
     art.innerHTML = `<img class="fview-img" src="${raw}" alt="${esc(r.name)}">`; renderMap([]);
   } else if (r.kind === 'pdf') {
-    art.innerHTML = `<iframe class="fview-pdf" src="${raw}"></iframe>`; renderMap([]);
+    const controller = pdfPreview = new AbortController();
+    art.innerHTML = '<div class="hint" role="status">正在载入 PDF…</div>'; renderMap([]);
+    import('./pdf-preview.mjs').then(({ previewPDF }) => previewPDF(art, raw, controller.signal)).catch(e => {
+      if (controller.signal.aborted) return;
+      const msg = e?.name === 'PasswordException' ? '此 PDF 需要密码。可用右上角「新标签页打开」或「下载」。'
+        : 'PDF 预览失败。可用右上角「新标签页打开」或「下载」。';
+      art.innerHTML = `<div class="hint" role="status">${msg}</div>`;
+    });
   } else {
     art.innerHTML = `<div class="hint">${r.kind === 'large' ? '文件超过 2 MB,不在页面里预览。' : '二进制文件,无法预览。'}<br>可以用右上角"下载"。</div>`; renderMap([]);
   }
@@ -2780,6 +2791,10 @@ function route() {
   if (imgv.open) {
     hideImage();
     if (location.hash === imgv.under) return;  // 关掉图片回到原页:不重新加载,阅读位置不变
+  }
+  if (curHash !== location.hash) {
+    pdfPreview?.abort();
+    pdfPreview = null;
   }
   curHash = location.hash;
   if (/^#\/g(\/|$)/.test(curHash)) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); detachTerm(); }

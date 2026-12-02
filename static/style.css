@@ -466,7 +466,10 @@ a.btn { font-size: 13px; border: 1px solid var(--line); background: var(--card);
   padding: 3px 10px; text-decoration: none; }
 a.btn:hover { border-color: var(--accent); color: var(--accent); }
 .fview-img { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; }
-.fview-pdf { width: 100%; height: calc(100vh - 150px); border: 1px solid var(--line); border-radius: 8px; }
+.pdf-nav { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 4px 0 14px; color: var(--muted); }
+.pdf-nav button { padding: 4px 10px; }
+.pdf-page:not([hidden]) { display: block; box-sizing: border-box; max-width: 100%; height: auto; margin: auto; background: #fff;
+  border: 1px solid var(--line); border-radius: 8px; }
 .code-wrap { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: auto; background: var(--code-bg);
   font: 13px/1.55 "CCNB Mono", Menlo, Consolas, monospace; position: relative; }
 .code-wrap pre { margin: 0; padding: 10px 14px; font: inherit; }
