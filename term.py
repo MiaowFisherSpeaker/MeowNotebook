@@ -798,6 +798,14 @@ def set_winsize(fd, rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def screen_size(cols, rows, fallback):
+    """把浏览器的行列数限制在应用最小尺寸和 PTY 的无符号短整数范围内。"""
+    try:
+        return min(65535, max(20, int(cols))), min(65535, max(5, int(rows)))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
 # 带序号的键盘输入:每个网页终端(cid)已写进 PTY 的最大序号。网络差时连接可能悄悄断掉,
 # 还在浏览器发送缓冲里的按键就丢了;客户端会保留没确认的输入,重连后补发,这里按序号去重,保证每个按键只写一次。
 _input_seq = OrderedDict()
@@ -821,7 +829,7 @@ def _claim_seq(cid, seq):
         return True
 
 
-def bridge(handler, name, cid=None):
+def bridge(handler, name, cid=None, cols=None, rows=None):
     """把一个 WebSocket 连接接到 `tmux attach -t name` 的 PTY 上。
     协议:客户端发文本帧,首字符 '0' = 键盘输入,'1' = {"cols","rows"} 调整大小,
     '2' = "<序号>:<输入>"(带确认的键盘输入,需要 URL 带 cid)。
@@ -835,12 +843,14 @@ def bridge(handler, name, cid=None):
         ws_send(sock, "\r\n[会话不存在或已结束]\r\n".encode(), 2)
         ws_send(sock, b"", 8)
         return
+    cols, rows = screen_size(cols, rows, (120, 40))
     pid, fd = pty.fork()
     if pid == 0:  # 子进程
+        # tmux attach 前设好浏览器尺寸,避免 agy 先以临时尺寸画一次,随后再清屏重画。
+        set_winsize(0, rows, cols)
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
         env.update(TERM="xterm-256color", COLORTERM="truecolor", LANG=env.get("LANG", "C.UTF-8"))
         os.execvpe("tmux", ["tmux", "-L", SOCKET, "-f", str(TMUX_CONF), "attach", "-t", f"={name}"], env)
-    set_winsize(fd, 40, 120)
     close_code = b""
     try:
         if cid:
@@ -876,7 +886,11 @@ def bridge(handler, name, cid=None):
                     ws_send(sock, f"a{seq}".encode(), 1)
                 elif kind == b"1":
                     size = json.loads(body)
-                    set_winsize(fd, max(5, int(size["rows"])), max(20, int(size["cols"])))
+                    if isinstance(size, dict):
+                        new_cols, new_rows = screen_size(size.get("cols"), size.get("rows"), (cols, rows))
+                        if (new_cols, new_rows) != (cols, rows):
+                            set_winsize(fd, new_rows, new_cols)
+                            cols, rows = new_cols, new_rows
             if not r:
                 ws_send(sock, b"", 9)  # 保活 ping
     except MessageTooBig:

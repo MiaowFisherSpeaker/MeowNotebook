@@ -2666,7 +2666,8 @@ class Handler(SimpleHTTPRequestHandler):
         if m:
             if self._same_origin():
                 cid = q.get("cid", [""])[0]
-                term.bridge(self, m.group(1), cid if re.fullmatch(r"[\w-]{8,64}", cid) else None)
+                term.bridge(self, m.group(1), cid if re.fullmatch(r"[\w-]{8,64}", cid) else None,
+                            cols=q.get("cols", [None])[0], rows=q.get("rows", [None])[0])
             return
         if u.path == "/api/events":
             page = q.get("page", [""])[0]

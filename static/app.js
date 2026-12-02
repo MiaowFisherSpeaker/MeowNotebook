@@ -1844,14 +1844,33 @@ $('#cm-menu').addEventListener('click', e => {
   else if (b.dataset.key) cmKeys({ keys: [b.dataset.key] });
 });
 
+function fittedTermSize() {
+  const terminal = tv.term;
+  if (!terminal) return null;
+  const fit = $('#termbox').offsetWidth && tv.fit.proposeDimensions();
+  const cols = Math.max(20, fit?.cols || terminal.cols), rows = Math.max(5, fit?.rows || terminal.rows);
+  if (terminal.cols !== cols || terminal.rows !== rows) terminal.resize(cols, rows);
+  return { cols, rows };
+}
+
+function sendTermSize(ws, size) {
+  if (!size || ws?.readyState !== 1) return;
+  const message = '1' + JSON.stringify(size);
+  if (ws.lastSize === message) return;
+  ws.send(message);
+  ws.lastSize = message;
+}
+
 function fitTerm() {
-  if (!tv.term || $('#termbox').offsetWidth === 0) return;
-  try { tv.fit.fit(); } catch {}
-  if (tv.ws?.readyState === 1) tv.ws.send('1' + JSON.stringify({ cols: tv.term.cols, rows: tv.term.rows }));
+  clearTimeout(tv.resizeTimer);
+  if (!tv.term || !$('#termbox').offsetWidth) return;
+  // 拖动窗口时只把停下来的尺寸送进 tmux。agy 会在收到实际尺寸变化时重画聊天记录。
+  tv.resizeTimer = setTimeout(() => sendTermSize(tv.ws, fittedTermSize()), 120);
 }
 
 function detachTerm() {
   clearTimeout(tv.retry);
+  clearTimeout(tv.resizeTimer);
   if (tv.ws) retireWS(tv.ws);
   tv.ro?.disconnect();
   tv.term?.dispose();
@@ -1986,13 +2005,18 @@ function retireWS(ws) {
 
 function connectTerm() {
   const name = tv.name;
+  if (!name || !tv.term) return;
+  clearTimeout(tv.retry);
+  clearTimeout(tv.resizeTimer);
   if (tv.ws) retireWS(tv.ws);
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/term/${name}?cid=${tv.cid}`);
+  const size = fittedTermSize();
+  const query = new URLSearchParams({ cid: tv.cid, ...size });
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/term/${name}?${query}`);
   ws.binaryType = 'arraybuffer';
   ws.mode = null;  // 'ack':服务器支持带确认的输入;'legacy':旧版服务器(还没重启),退回直接发送
   tv.ws = ws;
   ws.onopen = () => {
-    $('#term-overlay').hidden = true; fitTerm();
+    $('#term-overlay').hidden = true; sendTermSize(ws, fittedTermSize());
     setTimeout(() => {
       if (ws.mode || tv.ws !== ws || ws.readyState !== 1) return;
       ws.mode = 'legacy';
@@ -2000,6 +2024,7 @@ function connectTerm() {
     }, 5000);
   };
   ws.onmessage = e => {
+    if (tv.ws !== ws) return;
     if (typeof e.data === 'string') {  // "a<序号>":这之前的输入都已写进终端
       const n = +e.data.slice(1);
       tv.unacked = tv.unacked.filter(m => m.seq > n);
@@ -2015,7 +2040,7 @@ function connectTerm() {
   ws.onclose = async () => {
     if (tv.name !== name || tv.ws !== ws) return;
     await loadTerms();
-    if (tv.name !== name) return;  // 会话已结束,syncDock 已切回"继续"按钮
+    if (tv.name !== name || tv.ws !== ws) return;
     const ov = $('#term-overlay');
     ov.hidden = false;
     ov.textContent = '连接断开,正在重连…(点击立即重连)' + (tv.unacked.length ? ',已输入的内容会在重连后补发' : '');
