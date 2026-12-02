@@ -1,7 +1,7 @@
 // MeowNotebook 前端:会话列表、问答渲染(Markdown + KaTeX)、进行中会话自动刷新
 const $ = (s, el = document) => el.querySelector(s);
 const state = {
-  sessions: [], sid: null, data: null, version: null, jump: null, stars: [], starKeys: new Set(),
+  sessions: [], sid: null, data: null, version: null, jump: null, stars: [], starKeys: new Set(), excluded: new Set(),
   tab: localGet('tab', 'note'), eco: localGet('eco', '1') === '1', collapsed: new Set(JSON.parse(localGet('collapsed', '[]'))),
 };
 
@@ -102,6 +102,8 @@ function codeBoxes(html) {
 const FILE_EXT = /\.(md|markdown|txt|py|js|mjs|ts|tsx|jsx|json|jsonl|sh|bash|css|html|yaml|yml|toml|ini|conf|tex|bib|csv|tsv|xlsx|ipynb|pdf|png|jpe?g|gif|webp|svg|c|h|cpp|go|rs|java|rb|lua|sql|log|cfg)$/i;
 function pathHref(raw) {
   let t = raw.trim(), line = null;
+  if (/^file:\/\//i.test(t)) return localLink(t);
+  if (/^https?:\/\/\S+$/i.test(t)) return webHref(t);
   const lm = t.match(/^(.*?):(\d+)(?:-\d+)?$/);
   if (lm) { t = lm[1]; line = lm[2]; }
   if (!t || /\s/.test(t) || t.length > 300 || /^[a-z]+:\/\//i.test(t)) return null;
@@ -110,16 +112,20 @@ function pathHref(raw) {
   if (!hasSlash && !FILE_EXT.test(t)) return null;
   return fileHref(t, line);
 }
-function fileHref(t, line) {
-  const abs = /^[\/~]/.test(t) ? t : (mdCwd ? mdCwd.replace(/\/$/, '') + '/' : '') + t.replace(/^\.\//, '');
+function fileHref(t, line, cwd = mdCwd) {
+  const abs = /^[\/~]/.test(t) ? t : (cwd ? cwd.replace(/\/$/, '') + '/' : '') + t.replace(/^\.\//, '');
   return '#/f/' + encodeURIComponent(abs) + (line ? '@' + line : '');
 }
 // Markdown 链接 [名字](路径) 指向本机文件时(Codex 习惯这样给文件:</home/x/我的 报告.pdf>、/x/a.py:12、a.md#L10、file:///…),
 // 同样打开只读预览;不处理的话浏览器会当成本站网址,跳到一个没有样式的首页
-function localLink(raw) {
+function localLink(raw, cwd = mdCwd) {
   let t = raw.trim(), line = null;
   if (!t || /^([#?]|\/\/|\/api\/|www\.)/i.test(t)) return null;
-  if (/^file:\/\//i.test(t)) t = t.replace(/^file:\/\/(localhost(?=\/))?/i, '');
+  if (/^file:\/\//i.test(t)) {
+    const m = t.match(/^file:\/\/(?:localhost)?(\/.*)$/i);
+    if (!m) return null;
+    t = m[1];
+  }
   else if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[^\/:]*\.\w+:\d+(?:[-:]\d+)?$/.test(t)) return null;  // http:、mailto: 等;a.py:12 不是协议
   const hm = t.match(/#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i);
   if (hm) { t = t.slice(0, hm.index); line = hm[1]; }
@@ -127,7 +133,13 @@ function localLink(raw) {
   const lm = !line && t.match(/^(.*?):(\d+)(?:[-:]\d+)?$/);
   if (lm) { t = lm[1]; line = lm[2]; }
   t = decodeURIMaybe(t);
-  return t ? fileHref(t, line) : null;
+  return t ? fileHref(t, line, cwd) : null;
+}
+function webHref(raw) {
+  try {
+    const url = new URL(raw);
+    return /^https?:$/.test(url.protocol) ? url.href : null;
+  } catch { return null; }
 }
 DOMPurify.addHook('beforeSanitizeAttributes', n => {  // 在清洗之前换掉:file:// 会被清洗掉
   if (n.nodeName !== 'A' || !n.hasAttribute('href')) return;
@@ -142,7 +154,9 @@ function linkPaths(html) {
   return html.replace(/<a\b[\s\S]*?<\/a>|(?<!<pre>)<code>([^<]{2,300})<\/code>/g, (m, body) => {
     if (body === undefined) return m;  // 已经在链接里的不再套一层
     const href = pathHref(unesc(body));
-    return href ? `<a class="fpath" href="${href}" title="打开只读预览"><code>${body}</code></a>` : m;
+    if (!href) return m;
+    const preview = href.startsWith('#/f/') ? ' class="fpath" title="打开只读预览"' : '';
+    return `<a href="${esc(href)}"${preview}><code>${body}</code></a>`;
   });
 }
 
@@ -381,6 +395,7 @@ loadCli();
 // ---------- 会话列表 ----------
 // 同时发起的几次刷新(启动时、推送连上时、记录变化时…)共用一个请求
 let sessionsReq = null;
+const sessionExcluded = sid => !!sid && state.excluded.has(sid.split('_', 1)[0]);
 function loadSessions() {
   return sessionsReq ||= fetchSessions().finally(() => { sessionsReq = null; });
 }
@@ -389,10 +404,17 @@ async function fetchSessions() {
   if (!r) return;
   state.listLoaded = true;
   // 每 5~15 秒刷新一次,数据没变就不重建整个侧栏(几百个会话的 DOM)
-  const key = JSON.stringify([r.sessions, r.terms, r.qq]);
+  const key = JSON.stringify([r.sessions, r.terms, r.qq, r.excluded]);
   if (key === state.listKey) return;
   state.listKey = key;
   state.sessions = r.sessions;
+  state.excluded = new Set(r.excluded || []);
+  if (tabset.list.some(t => sessionExcluded(t.id))) {
+    tabset.list = tabset.list.filter(t => !sessionExcluded(t.id));
+    for (const id of tabset.cache.keys()) if (sessionExcluded(id)) tabset.cache.delete(id);
+    saveTabs();
+  }
+  if (sessionExcluded(state.sid)) location.replace('#');
   renderQQ(r.qq || {});
   onTerms(r.terms);
   renderSessions();
@@ -501,8 +523,7 @@ $('#sessions').addEventListener('click', async e => {
     if (r.error) return toast(r.error);
     await loadTerms();
     if (r.sid) { location.hash = '#/s/' + r.sid; if (narrow.matches) showSide(false); }
-    // codex / agy 的回答暂时只在终端里看得到:直接把终端打开
-    if (r.cli && r.cli !== 'claude' && !panelShown('terminal')) showPanel('terminal');
+    if (r.cli === 'codex' && !panelShown('terminal')) showPanel('terminal');
     loadSessions();
     return;
   }
@@ -594,6 +615,7 @@ const saveTabs = () => localSet('tabs', JSON.stringify(tabset.list.map(({ id, ti
 const tabIdx = id => tabset.list.findIndex(t => t.id === id);
 // 文件也能成为标签(从回答里的链接、文件面板打开的 md / 图片 / 代码…):id 是 "f:" + 路径。会话 id 不含冒号,不会撞
 const FILE_TAB = 'f:';
+const isAgyPending = sid => /^agy-[\da-f]{12}$/.test(sid || '');
 const isFileTab = id => id.startsWith(FILE_TAB);
 const tabHref = id => isFileTab(id) ? '#/f/' + encodeURIComponent(id.slice(FILE_TAB.length)) : '#/s/' + id;
 const baseName = p => p.replace(/\/+$/, '').split('/').pop() || p;
@@ -632,6 +654,14 @@ function closeTab(id) {
 }
 // 同一个标签换了会话(cc 换了新 id / 底部终端里 /clear)
 function renameTab(from, to) {
+  if (isAgyPending(from) && from !== to) {
+    if (cm.sid === from && cmSaveT) cmSaveDraft(true);
+    const draft = localGet(draftKey(from), '');
+    if (draft && !localGet(draftKey(to), '')) {
+      localSet(draftKey(to), draft);
+      localSet(draftKey(from), '');
+    }
+  }
   const i = tabIdx(from);
   if (i < 0 || from === to) return;
   tabset.cache.delete(from);
@@ -849,7 +879,7 @@ function renderHead() {
     `<span>${esc(meta.cwd || '')}</span>`, `<span>${fmtTime(meta.started)} → ${fmtTime(meta.updated)}</span>`,
     `<span>${meta.questions} 问</span>`, `<span><code>${meta.id}</code></span>`,
   ].join(''));
-  // 还没有记录的 codex / agy 终端:"resume / qa-notes 命令"没有意义(codex 有记录后就有)
+  // 新终端分配了真实会话 ID 后,才有可以复制的命令
   $('#s-actions').querySelectorAll('[data-copy]').forEach(b => { b.hidden = !!fk || (!!state.data.pending && !!meta.cli && meta.cli !== 'claude'); });
   const noteBtn = $('#tabs [data-tab=note]');
   noteBtn.disabled = !note;
@@ -868,13 +898,7 @@ function renderSession() {
   renderHead();
   const tab = note ? state.tab : 'raw';
   tabBtns(tab);
-  const other = state.data.meta.cli && state.data.meta.cli !== 'claude';
-  if (state.data.pending && other) {
-    const who = esc(cliName(state.data.meta.cli));
-    $('#article').innerHTML = `<div class="hint">${who} 会话。网页暂时还不显示 ${who} 的问答记录,回答请在终端里看(Ctrl/⌘+J 或输入框右下的"打开终端")。<br>` +
-      '下方的输入框照常可以发消息、排队,弹出选择菜单时也能直接点选项。</div>';
-    $('#toc').innerHTML = '';
-  } else if (state.data.pending) {
+  if (state.data.pending) {
     $('#article').innerHTML = '<div class="hint">新会话,还没有提问。<br>在下方的输入框里开始对话,问答会实时显示在这里。</div>';
     $('#toc').innerHTML = '';
   } else if (tab === 'note') renderNote(note);
@@ -1252,6 +1276,8 @@ const dock = $('#dock');
 
 function onTerms(terms) {
   if (!terms) return;
+  const previous = tv.bySid.get(state.sid);
+  const current = previous?.cli === 'agy' ? previous.name : state.data?.meta.id === state.sid && tv.name;
   tv.terms = terms;
   tv.bySid = new Map();
   // 终端当前所在的会话:有记录后用 sid(/clear 后会变),还没提问时用启动时指定的 launch_sid
@@ -1261,8 +1287,8 @@ function onTerms(terms) {
     if (k && tv.bySid.get(k)?.name !== tv.name) tv.bySid.set(k, t);
   }
   // 底部终端里 /clear 开了新会话 → 页面跟过去
-  if (tv.name && state.sid) {
-    const t = terms.find(t => t.name === tv.name);
+  if (state.sid) {
+    const t = terms.find(t => t.name === current || (isAgyPending(state.sid) && t.launch_sid === state.sid));
     if (t?.sid && t.sid !== state.sid) { renameTab(state.sid, t.sid); location.replace('#/s/' + t.sid); }
   }
   syncDock();
@@ -1274,7 +1300,7 @@ async function loadTerms() {
 }
 
 // 网页上继续这个会话时用的命令(提示文字里显示)
-const resumeCmd = () => state.data?.meta.cli === 'codex' ? 'codex resume' : '--resume';
+const resumeCmd = (cli = state.data?.meta.cli) => ({ codex: 'codex resume', agy: 'agy --resume' })[cli] || 'cc --resume';
 function syncDock() {
   requestAnimationFrame(layoutMap);
   const idle = !state.data || !!state.data.meta?.fork || $('#view').classList.contains('stars') || $('#view').classList.contains('file');  // 支线只读,没有终端
@@ -1287,7 +1313,7 @@ function syncDock() {
     $('#dock-kill').textContent = t.attach ? '关闭终端' : '结束会话';
     inputStatus();
     if (!panelShown('terminal')) detachTerm();  // 终端收着:不连网页终端,不占网络
-    else if (tv.name !== t.name) attachTerm(t.name);
+    else if (tv.name !== t.name) attachTerm(t);
   } else {
     detachTerm();
     dock.classList.remove('on');
@@ -1847,7 +1873,48 @@ function loadXterm() {
   })), Promise.resolve());
 }
 
-async function attachTerm(name) {
+function termLinkHref(uri, cwd) {
+  return /^file:\/\//i.test(uri) ? localLink(uri, cwd) : webHref(uri);
+}
+
+function openTermLink(uri, cwd) {
+  const href = termLinkHref(uri, cwd);
+  if (href?.startsWith('#/f/')) location.hash = href;
+  else if (href) window.open(href, '_blank', 'noopener,noreferrer');
+}
+
+function agyLinkProvider(terminal, cwd) {
+  return { provideLinks(row, callback) {
+    const buffer = terminal.buffer.active;
+    let first = row - 1, last = first;
+    while (first > 0 && buffer.getLine(first)?.isWrapped) first--;
+    while (buffer.getLine(last + 1)?.isWrapped) last++;
+    const points = [];
+    let text = '';
+    for (let y = first; y <= last; y++) {
+      const line = buffer.getLine(y);
+      if (!line) break;
+      for (let x = 0; x < line.length; x++) {
+        const cell = line.getCell(x);
+        if (!cell?.getWidth()) continue;
+        const chars = cell.getChars() || ' ';
+        text += chars;
+        for (let i = 0; i < chars.length; i++) points.push({ x: x + 1, y: y + 1 });
+      }
+    }
+    const links = [];
+    for (const match of text.matchAll(/\b(?:https?|file):\/\/(?:[^\s<>"'`\[\]{}()，。；！？、]+|\[[\da-f:]+\]|\([^()\s]+\))+/gi)) {
+      const uri = match[0].replace(/[.,;!?]+$/, '');
+      const start = points[match.index], end = points[match.index + uri.length - 1];
+      if (start.y <= row && row <= end.y && termLinkHref(uri, cwd)) {
+        links.push({ text: uri, range: { start, end }, activate: (_, url) => openTermLink(url, cwd) });
+      }
+    }
+    callback(links.length ? links : undefined);
+  } };
+}
+
+async function attachTerm({ name, cli, cwd }) {
   detachTerm();
   tv.name = name;
   try { await loadXterm(); } catch { if (tv.name === name) tv.name = null; toast('终端加载失败,网络不好?稍后会自动重试', 3000); return; }
@@ -1857,10 +1924,15 @@ async function attachTerm(name) {
     fontFamily: '"CCNB Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Sarasa Mono SC", monospace',
     // 光标闪烁是无限循环的 CSS 动画,终端有焦点时浏览器每帧都要处理,节能模式下关掉
     fontSize: 14, cursorBlink: !eco(), allowProposedApi: true, scrollback: 1000, theme: { background: '#1e1e1e' },
+    ...(cli === 'agy' ? {
+      minimumContrastRatio: 4.5,
+      linkHandler: { allowNonHttpProtocols: true, activate: (_, uri) => openTermLink(uri, cwd) },
+    } : {}),
   });
   tv.fit = new FitAddon.FitAddon();
   tv.term.loadAddon(tv.fit);
   tv.term.open($('#termbox'));
+  if (cli === 'agy') tv.term.registerLinkProvider(agyLinkProvider(tv.term, cwd));
   Object.assign(tv, { cid: crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now(), seq: 0, unacked: [] });
   // 输入法开着时(哪怕切在英文),按键的 keyCode 是 229,xterm 会改用"按键前后比对 textarea 内容"来猜输入了什么:
   // 打字快时比对错位,会丢字,回车清空 textarea 时还会多发一个退格。所以 229 的按键不交给 xterm 比对。
@@ -2364,7 +2436,10 @@ $('#send-note').addEventListener('click', async () => {
 
 document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
   const m = state.data?.meta; if (!m) return;
-  const text = b.dataset.copy === 'resume' ? `cd ${m.cwd} && ${m.cli === 'codex' ? 'codex resume' : 'cc --resume'} ${m.id}` : `/qa-notes ${m.id}`;
+  const cwd = (m.cwd || '').replace(/'/g, "'\\''");
+  const text = b.dataset.copy === 'resume'
+    ? (cwd ? `cd '${cwd}' && ` : '') + `${resumeCmd(m.cli)} ${m.id}`
+    : `/qa-notes ${m.id}`;
   try { await navigator.clipboard.writeText(text); toast('已复制: ' + text); }
   catch { prompt('复制下面的命令', text); }
 }));
@@ -2728,6 +2803,7 @@ function route() {
   if (sm) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); openSummary(sm[1] || null); return; }
   const m = location.hash.match(/^#\/s\/([\w-]+)(?:\/(\d+))?/);
   const sid = m ? m[1] : null;
+  if (sessionExcluded(sid)) { location.replace('#'); return; }
   if (m?.[2]) state.jump = +m[2];
   if (sid && sid === state.sid && state.data && state.jump) { state.tab = 'raw'; renderSession(); jumpToTurn(); return; }
   if (sid === state.sid && (sid || !$('#empty').hidden) && !$('#view').matches('.file, .stars')) return;

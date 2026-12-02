@@ -28,6 +28,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -43,6 +44,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import ProxyHandler, build_opener
 
+import agy_history
 import groups
 import qqbot
 import quota
@@ -137,6 +139,32 @@ def _clean_user_text(text):
     return "question", text.strip()
 
 
+_GROUP_MEMBER = re.compile(r"^你是(?:群聊)?「[^\n]+」的成员\s")
+
+
+def _group_prompt(text):
+    wrapped = "\n=====\n" in text
+    if wrapped and groups.AGY_SCHEMA_HEADER in text:
+        return True
+    if not text.startswith("你是") or "以及群主(真人)" not in text[:1000]:
+        return False
+    return (wrapped and bool(_GROUP_MEMBER.match(text))) or all(
+        f'"{key}"' in text for key in ("action", "messages", "reply_to", "remember")
+    )
+
+
+def excluded_workspace(cwd):
+    if not cwd:
+        return False
+    path = Path(cwd)
+    return (any(part.casefold() in {".cache", "groupchat", "anytimegroupchat"} for part in path.parts)
+            or path.is_relative_to(groups.DATA.resolve()))
+
+
+def excluded_session(meta):
+    return excluded_workspace(meta.get("cwd")) or bool(meta.get("_group_prompt"))
+
+
 class SessionParser:
     """把一个 .jsonl 会话解析成问答轮次。会话记录只会在末尾追加,所以解析状态留着:
     文件变长后 feed() 只读新增的行(进行中的长会话每秒都在写,不必每次从头解析几十 MB)。"""
@@ -219,7 +247,7 @@ class SessionParser:
         ts = a.get("timestamp") or d.get("timestamp")
         if self.cur is None:
             self._new_turn("question", text.strip(), ts)
-            self.meta["first_q"] = self.meta["first_q"] or text.strip()[:200]
+            self._first_question(text)
             return
         self.cur["follows"].append({"q": text.strip(), "ts": ts, "at": len(self.cur["texts"])})
         self.meta["updated"] = ts or self.meta["updated"]
@@ -229,6 +257,11 @@ class SessionParser:
         self.cur = {"kind": kind, "q": text, "ts": ts, "texts": [], "tools": 0, "notes": [], "q_images": [], "images": [],
                     "follows": []}
         self.turns.append(self.cur)
+
+    def _first_question(self, text, *, compact=False):
+        if text and not self.meta["first_q"]:
+            self.meta["_group_prompt"] = _group_prompt(text)
+            self.meta["first_q"] = (" ".join(text.split()) if compact else text.strip())[:200]
 
     def _line(self, raw, offset):
         try:
@@ -321,8 +354,8 @@ class SessionParser:
                 return
             self._new_turn(kind, text.strip() or "(图片)", ts)
             self.cur["q_images"] = q_imgs
-            if kind == "question" and not meta["first_q"]:
-                meta["first_q"] = text.strip()[:200]
+            if kind == "question":
+                self._first_question(text)
         else:
             if cur is None:
                 self._new_turn("question", "", ts)
@@ -362,6 +395,10 @@ _codex_sync_lock = threading.Lock()
 
 def is_codex(path):
     return path.parent == CODEX_LINKS
+
+
+def is_agy(path):
+    return path.parent == agy_history.HOME / "conversations"
 
 
 def sync_codex_links(force=False):
@@ -487,7 +524,7 @@ class CodexParser(SessionParser):
                 return
             self.turn_id = tid
             self._new_turn("question", text, ts)
-            meta["first_q"] = meta["first_q"] or text[:200]
+            self._first_question(text)
         else:
             txt = "\n\n".join(c.get("text", "") for c in content if c.get("text")).strip()
             if not txt:
@@ -507,9 +544,41 @@ class ForkParser(SessionParser):
     SIDECHAIN = True
 
 
+class AgyParser(SessionParser):
+    """Antigravity 的 SQLite 记录可重写已有轮次,每个版本读一次完整问答。"""
+
+    def __init__(self, path):
+        super().__init__(path)
+        title, cwd, updated = agy_history.summary(path)
+        self.meta.update(cli="agy", ai_title=title, cwd=cwd, updated=updated)
+
+    def can_resume(self, st):
+        return False
+
+    def feed(self):
+        try:
+            for user, text, ts, tools, cwd in agy_history.steps(self.path):
+                self.meta["started"] = self.meta["started"] or ts
+                if ts and (not self.meta["updated"] or _epoch(ts) > _epoch(self.meta["updated"])):
+                    self.meta["updated"] = ts
+                if user:
+                    self.meta["cwd"] = self.meta["cwd"] or cwd
+                    if text:
+                        self._first_question(text, compact=True)
+                        self._new_turn("question", text, ts)
+                elif self.cur is not None:
+                    if text:
+                        self.cur["texts"].append(text)
+                    self.cur["tools"] += tools
+        except sqlite3.Error as e:
+            raise OSError(f"无法读取 Antigravity 会话 {self.path.name}") from e
+
+
 def parser_for(path):
     if is_fork_file(path):
         return ForkParser(path)
+    if is_agy(path):
+        return AgyParser(path)
     return CodexParser(path) if is_codex(path) else SessionParser(path)
 
 
@@ -534,6 +603,8 @@ def session_forks(path):
                 continue
             f = mf.with_name(mf.name[:-len(".meta.json")] + ".jsonl")
             meta = cached_meta(f)
+            if excluded_session(meta):
+                continue
             mtime = f.stat().st_mtime
         except (OSError, ValueError):
             continue
@@ -550,7 +621,7 @@ def find_fork(fid):
     if not p:
         return None
     f = p.parent / p.stem / "subagents" / f"agent-{m.group(2)}.jsonl"
-    return (p, f) if f.exists() else None
+    return (p, f) if visible_record(f) else None
 
 
 def find_record(sid):
@@ -597,9 +668,9 @@ _full_cache_size = 0
 _cache_lock = threading.Lock()
 
 
-def _file_key(path):
-    st = path.stat()
-    return st.st_mtime_ns, st.st_size
+def _file_key(path, st=None):
+    st = st or path.stat()
+    return agy_history.file_key(path, st) if is_agy(path) else (st.st_mtime_ns, st.st_size)
 
 
 def _turns_size(turns):
@@ -611,7 +682,7 @@ def cached_parse(path):
     """完整解析结果 (meta, turns),LRU 缓存。"""
     global _full_cache_size
     st = path.stat()
-    key = st.st_mtime_ns, st.st_size
+    key = _file_key(path, st)
     with _cache_lock:
         hit = _full_cache.get(path)
         if hit and hit[0] == key:
@@ -647,14 +718,17 @@ _meta_saved = 0.0
 
 
 def _code_stamp():
-    st = Path(__file__).stat()
-    return f"{st.st_mtime_ns}-{st.st_size}"
+    stamps = (Path(source).stat() for source in (__file__, agy_history.__file__))
+    return "2-" + "-".join(f"{st.st_mtime_ns}-{st.st_size}" for st in stamps)
+
+
+_META_CODE_STAMP = _code_stamp()
 
 
 def _read_meta_cache():
     try:
         d = json.loads(META_CACHE.read_text(encoding="utf-8"))
-        if d.get("code") == _code_stamp() and isinstance(d.get("files"), dict):
+        if d.get("code") == _META_CODE_STAMP and isinstance(d.get("files"), dict):
             return d["files"]
     except (OSError, ValueError):
         pass
@@ -691,7 +765,7 @@ def _save_meta_cache(force=False):
         META_CACHE.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=META_CACHE.parent, prefix=".meta-cache.")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"code": _code_stamp(), "files": files}, f, ensure_ascii=False)
+            json.dump({"code": _META_CODE_STAMP, "files": files}, f, ensure_ascii=False)
         os.replace(tmp, META_CACHE)
     except OSError:
         pass
@@ -711,16 +785,27 @@ def all_session_files():
     return [p for p, _ in session_index().files]
 
 
+def visible_record(path):
+    try:
+        return not excluded_session(cached_meta(path))
+    except OSError:
+        return False
+
+
 def find_session(sid):
     p = session_index().by_id.get(sid)
     if p and p.exists():
         return p
     for p in PROJECTS.glob(f"*/{sid}.jsonl"):  # 索引建立之后才出现的会话
-        return p
-    if re.fullmatch(r"[0-9a-f-]{36}", sid or ""):  # 刚开始写的 codex 会话:软链接可能还没建
+        if visible_record(p):
+            return p
+    if agy_history.ID.fullmatch(sid or ""):
+        agy = agy_history.conversation_path(sid)
+        if visible_record(agy):
+            return agy
         sync_codex_links(force=not (CODEX_LINKS / f"{sid}.jsonl").exists())
         p = CODEX_LINKS / f"{sid}.jsonl"
-        if p.exists():
+        if visible_record(p):
             return p
     return None
 
@@ -730,9 +815,21 @@ class SessionIndex:
     只要有文件新增、删除或变化(mtime / 大小)就重建;重建只读元数据缓存,通常是毫秒级。"""
 
     def __init__(self, files):
-        self.files = files  # [(path, mtime)],按 mtime 从新到旧
-        self.meta = {p: cached_meta(p) for p, _ in files}
-        self.by_id = {p.stem: p for p, _ in files}
+        self.files, self.meta, self.fingerprints = [], {}, {}
+        self.incomplete, self.excluded = False, set()
+        for p, mtime, key in files:  # 按 mtime 从新到旧
+            try:
+                meta = cached_meta(p)
+            except OSError:
+                self.incomplete = True
+                continue
+            if excluded_session(meta):
+                self.excluded.add(p.stem)
+                continue
+            self.meta[p] = meta
+            self.fingerprints[p.stem] = key
+            self.files.append((p, mtime))
+        self.by_id = {p.stem: p for p, _ in self.files}
         self.succ, self.prev = {}, {}
         for p, m in self.meta.items():
             nxt = self.by_id.get(m["continued_in"]) if m["continued_in"] else None
@@ -770,16 +867,17 @@ def session_index():
             return _index[2]
     files = []
     sync_codex_links()
-    for p in [*PROJECTS.glob("*/*.jsonl"), *CODEX_LINKS.glob("*.jsonl")]:
+    for p in [*PROJECTS.glob("*/*.jsonl"), *CODEX_LINKS.glob("*.jsonl"), *agy_history.files()]:
         try:
             st = p.stat()
         except OSError:
             continue
-        files.append((p, st.st_mtime, st.st_mtime_ns, st.st_size))
+        key = _file_key(p, st)
+        files.append((p, key[0] / 1e9, key))
     files.sort(key=lambda x: x[1], reverse=True)
-    key = tuple((p, ns, sz) for p, _, ns, sz in files)
+    key = tuple((p, stamp) for p, _, stamp in files)
     with _index_lock:
-        idx = _index[2] if _index and _index[1] == key else SessionIndex([(p, mt) for p, mt, _, _ in files])
+        idx = _index[2] if _index and _index[1] == key and not _index[2].incomplete else SessionIndex(files)
         _index = (time.monotonic(), key, idx)
     _save_meta_cache()
     return idx
@@ -814,7 +912,7 @@ def project_dir_for(cwd):
 def current_session(cwd=None):
     d = project_dir_for(cwd or os.getcwd())
     files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return files[0] if files else None
+    return next((p for p in files if visible_record(p)), None)
 
 
 def _epoch(ts):
@@ -966,6 +1064,13 @@ def codex_holders():
 def session_owner(path, terms=None):
     """不是网页能接管的(cc 启动的 tmux 终端之外的)、正在使用这个会话的 cc 进程,没有则 None。
     同一条接续链上的会话算同一个(cc 接续时会换新 id)。"""
+    if is_agy(path):
+        pid = agy_history.active_sessions().get(path.stem)
+        if pid and not any(pid in _proc_tree(t["pid"]) for t in (terms if terms is not None else term.list_sessions())
+                           if t["cli"] == "agy" and t.get("pid")):
+            owner = {"pid": pid, "label": "别的 Antigravity 终端", "platform": None, "job": None}
+            return {**owner, "message": owner_message(owner)}
+        return None
     if is_codex(path):  # codex:看哪个 codex 进程开着这个会话的记录,不是网页终端里的就是"别的终端"
         pid, daemon = codex_holders().get(path.stem) or (None, False)
         if pid:
@@ -1107,13 +1212,26 @@ def link_terms(terms):
     """tmux 终端 → 它当前所在的 cc 会话。
     优先用启动时指定的会话(--session-id / --resume);若终端里用 /clear 开了新会话,则取同目录下满足以下条件的最新会话:
     在终端创建之后才开始、开始时原会话已不再写入问答、且没被其他终端占用。"""
+    excluded = session_index().excluded if terms else set()
+    terms = [t for t in terms if not excluded_workspace(t["cwd"]) and t["launch_sid"] not in excluded]
     claimed = {t["launch_sid"] for t in terms if t["launch_sid"]}
+    agy_owners = agy_history.active_sessions() if any(t.get("cli") == "agy" for t in terms) else {}
     for t in terms:
-        if t.get("cli", "claude") != "claude":  # codex:进程开着哪个记录就是哪个会话;agy 还不读记录,用启动时给的临时 ID
+        if t.get("cli", "claude") != "claude":
             scr = term.screen_state(t["name"], t["cli"])
             t["screen"] = {k: scr[k] for k in ("ready", "busy", "menu")}
-            sid = codex_term_sid(t) if t["cli"] == "codex" else None
+            if t["cli"] == "agy":
+                pids = set(_proc_tree(t["pid"])) if t.get("pid") else set()
+                ids = [sid for sid, pid in agy_owners.items() if pid in pids]
+                sid = ids[0] if len(ids) == 1 else None
+            else:
+                sid = codex_term_sid(t)
+            if sid in excluded:
+                t["sid"] = sid
+                continue
             t["sid"] = sid if sid and find_session(sid) else None
+            if t["cli"] == "agy" and t["sid"]:
+                _bind_agy_alias(t["launch_sid"], t["sid"])
             continue
         reg = next((pr for pr in live_processes() or () if pr["pid"] == t.get("pid")), None)
         hook = pane_record(t.get("pane"))
@@ -1176,12 +1294,14 @@ def link_terms(terms):
         p = t["sid"] and find_session(t["sid"])
         if p:
             t["sid"] = latest_continuation(p).stem
-    return terms
+    return [t for t in terms if t["sid"] not in excluded]
 
 
 def pending_title(t):
     if t.get("cli", "claude") == "claude":
         return "新会话(尚未提问)"
+    if t["cli"] == "agy":
+        return f"Antigravity · {t['name']}"
     return f"{term.CLIS[t['cli']]['label']} 会话" + (f" · {t['effort']}" if t.get("effort") else "")
 
 
@@ -1369,6 +1489,12 @@ def save_stars(stars):
         raise
 
 
+def visible_stars(stars):
+    excluded = session_index().excluded
+    return [x for x in stars if x["sid"] not in excluded and not excluded_workspace(x.get("cwd"))
+            and not _group_prompt(x.get("q") or "")]
+
+
 def migrate_stars():
     """收藏所在的会话被接续后,把收藏改挂到最新的会话上(问答时间戳随历史一起复制,保持不变)。"""
     with _stars_lock:
@@ -1380,7 +1506,7 @@ def migrate_stars():
                 x["sid"], changed = latest.stem, True
         if changed:
             save_stars(stars)
-        return stars
+        return visible_stars(stars)
 
 
 def toggle_star(sid, ts, on):
@@ -1403,7 +1529,7 @@ def _toggle_star(sid, ts, on):
                          "q": t["q"], "a": t["texts"][-1] if t["texts"] else "",
                          "starred_at": datetime.now().astimezone().isoformat(timespec="seconds")})
     save_stars(stars)
-    return stars
+    return visible_stars(stars)
 
 
 # ---------------------------------------------------------------- 网页继续对话
@@ -1506,7 +1632,9 @@ def slash_commands(cli, cwd=None):
 
 def session_cli_info(sid):
     """输入框要的东西:这个会话的命令行、能选的模型 / 强度、现在用的模型 / 强度、斜杠命令候选。"""
-    t = next((t for t in link_terms(term.list_sessions()) if (t["sid"] or t["launch_sid"]) == sid), None)
+    terms = link_terms(term.list_sessions())
+    sid = _agy_aliases.get(sid, sid)
+    t = next((t for t in terms if (t["sid"] or t["launch_sid"]) == sid), None)
     p = find_session(sid)
     meta = cached_meta(p) if p else None
     cli = t["cli"] if t else (meta or {}).get("cli") or ("codex" if p and is_codex(p) else "claude")
@@ -1563,7 +1691,9 @@ def set_session_model(sid, model=None, effort=None):
 
 
 def running_term(sid):
-    return next((t["name"] for t in link_terms(term.list_sessions()) if (t["sid"] or t["launch_sid"]) == sid), None)
+    terms = link_terms(term.list_sessions())
+    sid = _agy_aliases.get(sid, sid)
+    return next((t["name"] for t in terms if (t["sid"] or t["launch_sid"]) == sid), None)
 
 
 _sent = OrderedDict()  # 网页发来的消息 id → 结果:网络差时网页会重发同一条,只输入一次
@@ -1577,6 +1707,22 @@ _sent_lock = threading.Lock()
 QUEUE = ROOT / "data" / "queue.json"
 DRAFTS = ROOT / "data" / "drafts.json"
 _qlock = threading.Lock()
+_agy_aliases = {}  # 临时标签 ID → 第一次保存时的会话 ID
+
+
+def _bind_agy_alias(temp, sid):
+    if not temp or not temp.startswith("agy-"):
+        return
+    with _qlock:
+        if temp in _agy_aliases:
+            return
+        q = _read_json(QUEUE, {})
+        if temp in q:
+            q[sid] = sorted(q.pop(temp) + q.get(sid, []), key=lambda item: item["ts"])
+            _write_json(QUEUE, q)
+        _q_cool[sid] = max(_q_cool.get(sid, 0), _q_cool.pop(temp, 0))
+        _q_idle.pop(temp, None)
+        _agy_aliases[temp] = sid
 
 
 def _read_json(path, default):
@@ -1596,12 +1742,13 @@ def _write_json(path, data):
 
 def queue_items(sid):
     with _qlock:
-        return _read_json(QUEUE, {}).get(sid, [])
+        return _read_json(QUEUE, {}).get(_agy_aliases.get(sid, sid), [])
 
 
 def _queue_edit(sid, fn):
     """在锁里改某个会话的队列;fn(items) 原地修改并返回结果。改完推送给网页。"""
     with _qlock:
+        sid = _agy_aliases.get(sid, sid)
         q = _read_json(QUEUE, {})
         items = q.get(sid, [])
         res = fn(items)
@@ -1791,22 +1938,33 @@ def session_keys(sid, body):
     return {"ok": True}
 
 
+_resume_lock = threading.Lock()
+
+
 def continue_session(sid):
     """返回运行这个会话的 tmux 终端;没有就以 --resume 在后台新开一个。"""
+    with _resume_lock:
+        return _continue_session(sid)
+
+
+def _continue_session(sid):
     terms = link_terms(term.list_sessions())
+    sid = _agy_aliases.get(sid, sid)
     name = next((t["name"] for t in terms if (t["sid"] or t["launch_sid"]) == sid), None)
     if name:
         return name
     p = find_session(sid)
-    if p and is_codex(p):  # codex 的历史会话:codex resume <ID>
+    if p and (is_codex(p) or is_agy(p)):
         owner = session_owner(p, terms)
         if owner:
             raise ValueError(owner_message(owner))
         meta = cached_meta(p)
         cwd = meta["cwd"] if meta["cwd"] and os.path.isdir(meta["cwd"]) else str(Path.home())
         prefs = cli_prefs()
-        return term.new_session(cwd, ["resume", sid], cli="codex", effort=prefs["effort"].get("codex"),
-                                model=prefs["model"].get("codex"), sid=sid)
+        cli = meta["cli"]
+        args = ["--resume", sid] if cli == "agy" else ["resume", sid]
+        return term.new_session(cwd, args, cli=cli, effort=prefs["effort"].get(cli),
+                                model=prefs["model"].get(cli), sid=sid)
     if not p:
         cli = sid.split("-", 1)[0]
         if cli in term.CLIS and cli != "claude":
@@ -1854,7 +2012,7 @@ def changed_turns(path, have, version, turns):
 
 def session_summary(path):
     meta = cached_meta(path)
-    mtime = path.stat().st_mtime
+    mtime = _file_key(path)[0] / 1e9
     return {
         "id": meta["id"], "title": meta["title"], "cwd": meta["cwd"] or path.parent.name, "cli": meta.get("cli", "claude"),
         "first_q": meta["first_q"], "questions": meta["questions"],
@@ -2170,7 +2328,7 @@ def watcher():
                 continue
         try:
             idx = session_index()
-            now = {p.stem: mt for p, mt in idx.files}
+            now = dict(idx.fingerprints)
             for p, mt in idx.files:  # 一天内动过的会话,它的支线也盯着(网页里开着支线时据此刷新)
                 if time.time() - mt > 86400:
                     break
@@ -2587,18 +2745,22 @@ class Handler(SimpleHTTPRequestHandler):
                         s["running"] = running.get(s["id"])
                         s["forks"] = session_forks(p)
                         items.append(s)
-                return self._json({"sessions": items, "terms": terms, "now": time.time(), "qq": qqbot.info()})
+                return self._json({"sessions": items, "terms": terms, "excluded": sorted(session_index().excluded),
+                                   "now": time.time(), "qq": qqbot.info()})
             m = re.fullmatch(r"/api/session/([\w-]+)", u.path)
             if m and FORK_RE.fullmatch(m.group(1)):
                 return self._json(self._fork(m.group(1), q.get("v", [""])[0]))
             if m:
-                p = find_session(m.group(1))
+                sid = m.group(1)
+                p = find_session(sid)
                 if not p or not cached_meta(p)["questions"]:
-                    t = next((t for t in link_terms(term.list_sessions())
-                              if (t["sid"] or t["launch_sid"]) == m.group(1)), None)
+                    terms = link_terms(term.list_sessions())
+                    if sid in _agy_aliases:
+                        return self._json({"moved": _agy_aliases[sid]})
+                    t = next((t for t in terms if (t["sid"] or t["launch_sid"]) == sid), None)
                     if t:
                         return self._json({"pending": True, "active": True, "version": "pending", "note": None, "turns": [],
-                                           "meta": {"id": m.group(1), "title": pending_title(t), "cwd": t["cwd"], "cli": t["cli"],
+                                           "meta": {"id": sid, "title": pending_title(t), "cwd": t["cwd"], "cli": t["cli"],
                                                     "questions": 0, "started": None, "updated": None}})
                 if not p:
                     return self._json({"error": "not found"}, 404)
@@ -2606,14 +2768,16 @@ class Handler(SimpleHTTPRequestHandler):
                 if latest != p:
                     return self._json({"moved": latest.stem})
                 note = find_note(p)
-                version = f"{p.stat().st_mtime_ns}-{note['mtime'] if note else 0}"
+                mtime, fingerprint = _file_key(p)
+                stamp = fingerprint if is_agy(p) else mtime
+                version = f"{stamp}-{note['mtime'] if note else 0}"
                 have = q.get("v", [""])[0]
                 owner = session_owner(p)
                 if have == version:
                     return self._json({"unchanged": True, "version": version, "owner": owner})
                 meta, turns = cached_parse(p)
                 meta = {k: v for k, v in meta.items() if k != "_images"}
-                res = {"meta": meta, "version": version, "active": time.time() - p.stat().st_mtime < ACTIVE_SECONDS,
+                res = {"meta": meta, "version": version, "active": time.time() - mtime / 1e9 < ACTIVE_SECONDS,
                        "owner": owner, "via": session_summary(p)["via"]}
                 changed = changed_turns(p, have, version, turns)
                 if changed is not None:  # 进行中的会话:只回变化的轮次,前端只重画这些
@@ -2770,7 +2934,7 @@ def group_records(op, a, root):
                 continue
             if s and s["questions"] and ok(s["cwd"]):
                 yield p, s
-    stars = [x for x in load_stars() if ok(x.get("cwd"))]
+    stars = [x for x in visible_stars(load_stars()) if ok(x.get("cwd"))]
     if op == "search_records":
         q = str(a.get("query") or "")[:200]
         words = [w for w in q.lower().split() if w]

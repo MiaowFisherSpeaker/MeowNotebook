@@ -65,6 +65,7 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
 - 侧栏顶部的 **Claude / Codex / Antigravity** 标签:每个命令行的会话分开列,不混在一起;标签上是会话数,
   有会话在回答 / 在等你选择时亮一个点。选中哪个,项目上的 new 就用它打开(同样以 bypass 模式运行);
   只有其他命令行会话的项目收在列表底下的"其他项目"里,也能直接 new。运行中的会话标着"回答中 / 等你选择 / 运行中"。
+  群聊生成的记录、Group Chat 工作区和 `.cache` 目录下的会话从 Notebook 会话列表和搜索中排除。
 - **模型和思考强度**在输入框里选:底栏左边的按钮显示这个会话现在的模型 · 强度,点开选;或者输入 `/model`、`/effort`
   (后面会列出可选的模型 / 强度,`/model sonnet`、`/effort high` 这样直接写也行)。只对这个会话,同时记成这个命令行
   新会话的默认;cc 默认 **Opus 5.5 · medium**。cc 是走它自己的 /model 菜单按"只用于本会话",不会改 cc 的全局设置;
@@ -76,7 +77,9 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
     没在运行的历史会话发消息时以 `codex resume` 在后台启动;回答中插进来的消息显示成 #n-1 这样的追问。
     网页开的 Codex 以 `--no-daemon` 运行(不用 codex 共享的后台服务),这样才能知道每个终端在哪个会话;
     会话正在别的 codex 窗口里打开时,网页会提示,不会再开一个进程同时写它。
-  - **agy**:目前只有终端和输入框(发消息、排队、点菜单选项),问答记录要在终端里看。
+  - **agy**:读取 Antigravity CLI 本机保存的问答,使用会话标题或第一条提问。历史会话可以搜索、收藏和用
+    `agy --resume` 继续。Linux 上的运行中终端会自动关联到对应的会话标签。问答里的本地文件链接在 Notebook
+    中打开预览,网页链接用浏览器打开。
 
 ### ⚠ 必看
 

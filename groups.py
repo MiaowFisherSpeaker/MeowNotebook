@@ -29,6 +29,7 @@ import term
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("CCNB_GROUPS_DIR") or ROOT / "data" / "groups")
+AGY_SCHEMA_HEADER = "只输出一个 JSON 对象,不要代码块,符合这个 JSON Schema:"
 PEOPLE, MEMORY, DRAFTS = DATA / "people.json", DATA / "memory.json", DATA / "drafts.json"
 USAGE, SPEND, QQ_PENDING, SETTINGS = DATA / "usage.json", DATA / "spend.json", DATA / "qq-pending.json", DATA / "settings.json"
 TURN_TIMEOUT = int(os.environ.get("CCNB_GROUPS_TIMEOUT", "240"))
@@ -560,7 +561,7 @@ def call(key, cli, model, system, prompt, schema, web=True, timeout=None, effort
             if records:  # agy 不能按次接工具:它在 lookup 里写要查什么,程序查好再问它一遍
                 schema = {**schema, "properties": {**schema["properties"], "lookup": LOOKUP}, "required": [*schema["required"], "lookup"]}
             # 不用 --json-schema:格式复杂时它偶尔要两分多钟;写在提示里,自己解析
-            shape = "\n\n只输出一个 JSON 对象,不要代码块,符合这个 JSON Schema:\n" + json.dumps(schema, ensure_ascii=False)
+            shape = "\n\n" + AGY_SCHEMA_HEADER + "\n" + json.dumps(schema, ensure_ascii=False)
             if records:
                 shape += ("\n\n群主的会话、收藏、笔记、别的群聊不在任何文件里,也不在网上,用工具找不到。要看就一步都别找,直接输出 JSON:别的字段留空,lookup 写要查什么,例如 "
                           '[{"op":"search_records","kind":"sessions","id":"","query":"关键词","start":0}] 或 [{"op":"list_records","kind":"sessions","id":"","query":"","start":0}];'
