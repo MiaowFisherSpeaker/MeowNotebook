@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPConnection
 from pathlib import Path
@@ -278,6 +279,74 @@ def session_files(force=False):
                 pass
         _link_time = now
         return list(LINKS.glob("*.jsonl"))
+
+
+@contextmanager
+def headless_command(model=None, effort=None, access="chat", web=False):
+    """Isolated one-shot run using the local DSH provider configuration."""
+    default = {"provider": "deepseek-official", "model": "deepseek-flash"}
+    try:
+        default = model_catalog()["default"]
+    except (RuntimeError, ValueError):
+        pass
+    if model:
+        provider, _, name = model.partition("/")
+        if not provider or not name:
+            raise ValueError("DSH 模型需要指定 provider/model")
+        selected = {"provider": provider, "model": name}
+    else:
+        selected = dict(default)
+    if effort:
+        selected["reasoningEffort"] = effort
+    allowed = ["web_search", "web_fetch"] if web else []
+    if access in ("read", "auto"):
+        allowed.extend(["read", "glob", "grep", "read_image"])
+    if access == "auto":
+        allowed.extend(["write", "edit", "bash"])
+    with tempfile.TemporaryDirectory(prefix="ccnb-dsh-") as tmp:
+        overlay = Path(tmp) / "overlay.yml"
+        rows = [
+            {"id": "session-persistence-jsonl", "config": {"root": str(Path(tmp) / "sessions")}},
+            {"id": "session-title-llm", "disabled": True},
+            {"id": "agent-instructions", "disabled": access == "chat"},
+            {"id": "agent-default-model", "config": selected},
+            {"id": "credentials", "disabled": False},
+            {"id": "authorization", "disabled": False},
+            {"id": "deepseek-account", "disabled": False},
+            {"insert": [{"id": "meownotebook-tools", "name": str(Path(__file__).with_name("dsh-tools.mjs")),
+                         "config": {"allowed": allowed}}]},
+        ]
+        overlay.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        permission = "workspace-write" if access == "auto" else "read-only"
+        yield [BIN, "--profile", "headless", "--patch", str(overlay), "--json",
+               "--permission-mode", permission, "--approval-policy", "never", "-"]
+
+
+def run_events(out):
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def final_text(events, code, error):
+    final = next((event for event in reversed(events) if event.get("type") == "final"), {})
+    text = str(final.get("text") or "").strip()
+    if not code and (final.get("reason") or {}).get("kind") == "completed" and text:
+        return text
+    detail = (final.get("reason") or {}).get("error") or {}
+    message = detail.get("message") or next((e.get("message") for e in reversed(events) if e.get("type") == "error"), None)
+    raise RuntimeError((message or error.strip() or "DSH 没有返回回答")[-600:])
+
+
+def generate(text, timeout, model=None, effort=None):
+    with headless_command(model, effort) as command, tempfile.TemporaryDirectory(prefix="ccnb-dsh-work-") as cwd:
+        proc = subprocess.run(command, input=text, capture_output=True, timeout=timeout, cwd=cwd,
+                              encoding="utf-8", errors="replace")
+    return final_text(list(run_events(proc.stdout)), proc.returncode, proc.stderr)
 
 
 def serve_web():

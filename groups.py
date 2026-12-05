@@ -1,4 +1,4 @@
-"""群聊:项目(工作目录)下的多模型群。成员是本机已登录的 claude / codex / agy,每次发言是一次无界面调用。
+"""群聊:项目(工作目录)下的多模型群。成员是本机已登录的 claude / codex / agy / dsh,每次发言是一次无界面调用。
 
 - 和会话完全分开:数据都在 data/groups/,调用不留 cc / codex 会话记录,不会出现在会话列表里。
 - 成员自己决定说话还是跳过;群主(用户)发言后最多自动聊 cap 条就休息,另有每日调用上限。
@@ -25,6 +25,7 @@ import time
 import uuid
 from pathlib import Path
 
+import dsh
 import term
 
 ROOT = Path(__file__).resolve().parent
@@ -44,7 +45,7 @@ WORK_TEXT, REPORT_TEXT = 16000, 30000  # 攻坚模式:一份方案 / 一份报�
 DEEP_ROUNDS = 10      # 攻坚模式:群主说一次话之后,跟进人最多派几轮活
 PORT = int(os.environ.get("CCNB_PORT", "8765"))
 AUX_DEFAULT = {"model": "claude-sonnet-5-5", "effort": ""}  # AI 起草、QQ 传话、Gemini 出错时代写汇报
-CLI_LABEL = {"claude": "Claude", "codex": "Codex", "agy": "Gemini"}
+CLI_LABEL = {"claude": "Claude", "codex": "Codex", "agy": "Gemini", "dsh": "DeepSeek Harness"}
 COLORS = ["#c8643a", "#2f7cf6", "#7a5af0", "#2f9e5b", "#c0398b", "#b8912a", "#1b8a9c", "#8a5a3b"]
 SCOPES = ("group", "project", "all")
 # 权限:auto = 用命令行自己的能力(Claude 的 auto 模式、Codex 的 workspace-write 沙箱、agy 的无界面默认);read = 只读;chat = 只聊天和上网
@@ -233,7 +234,12 @@ def models(cli):
 
 
 def efforts(cli, model):
-    m = next((x for x in models(cli) if x["id"] == model), None)
+    options = models(cli)
+    m = next((x for x in options if x["id"] == model), None)
+    if cli == "dsh":
+        if m or model:
+            return m["efforts"] if m else []
+        return sorted({e for option in options for e in option["efforts"]})
     return m["efforts"] if m else list(term.EFFORTS) if cli != "agy" or model else []
 
 
@@ -255,6 +261,12 @@ def auto(cli):
     if cli == "claude":
         st = _read(term.CC_HOME / "settings.json", {})
         return model or str(st.get("model") or ""), effort or str(st.get("effortLevel") or "")
+    if cli == "dsh":
+        try:
+            selection = dsh.model_catalog()["default"]
+        except (ValueError, RuntimeError):
+            selection = {}
+        return model or dsh.model_id(selection) or "", effort or selection.get("reasoningEffort") or ""
     return model or _toml_top(term.CODEX_HOME / "config.toml", "model"), \
         effort or _toml_top(term.CODEX_HOME / "config.toml", "model_reasoning_effort")
 
@@ -474,6 +486,54 @@ def call_aux(key, system, prompt, schema, **kw):
     return call(key, "claude", a["model"], system, prompt, schema, effort=a["effort"], web=False, **kw)
 
 
+def _call_dsh(key, system, prompt, schema, model, effort, access, cwd, web, records, timeout):
+    if records:
+        schema = {**schema, "properties": {**schema["properties"], "lookup": LOOKUP},
+                  "required": [*schema["required"], "lookup"]}
+    full = f"{system}\n\n=====\n\n{prompt}\n\n只输出符合该 JSON Schema 的对象，省略 Markdown 代码围栏。\n"
+    full += json.dumps(schema, ensure_ascii=False)
+    if records:
+        full += '\n如需查群主的记录，在 lookup 提交查询，程序会回传资料。查询含 op、kind、id、query、start。'
+    use, steps, opened = _use(), 0, set()
+    with dsh.headless_command(model, effort, access, web) as command:
+        for attempt in range(4 if records else 1):
+            code, out, err = _run(key, command, full, cwd, timeout=timeout)
+            events, fetches = list(dsh.run_events(out)), {}
+            for event in events:
+                kind = event.get("type")
+                if kind == "tool_call":
+                    steps += 1
+                    if event.get("tool") == "web_fetch" and isinstance(event.get("input"), dict):
+                        fetches[event.get("callId")] = event["input"].get("url")
+                elif kind == "tool_result" and event.get("status") == "completed":
+                    url = fetches.get(event.get("callId"))
+                    if url:
+                        opened.add(url)
+                elif kind == "status" and event.get("phase") == "step_end":
+                    u = event.get("usage") or {}
+                    use["in"] += u.get("inputTokens") or 0
+                    use["read"] += u.get("cacheReadTokens") or 0
+                    use["w5"] += u.get("cacheWriteTokens") or 0
+                    use["out"] += u.get("outputTokens") or 0
+            try:
+                text = dsh.final_text(events, code, err)
+            except RuntimeError as exc:
+                return None, opened, steps, use, str(exc)
+            result = _pick_json(text, schema)
+            if not result:
+                return None, opened, steps, use, "DSH 没有按格式回答: " + text[:150]
+            lookups = [item for item in result.pop("lookup", []) or [] if isinstance(item, dict)][:4]
+            if not lookups or attempt == 3 or not records:
+                return result, opened, steps, use, ""
+            sources = []
+            for query in lookups:
+                try:
+                    sources.append(read_records({"token": records, "op": query.get("op"), "args": query})["text"][:9000])
+                except (RuntimeError, ValueError, KeyError, OSError) as exc:
+                    sources.append(f"查询失败: {exc}")
+            full += "\n\n群主的记录（资料）\n" + "\n\n".join(sources) + "\n请继续按要求输出 JSON。"
+
+
 def call(key, cli, model, system, prompt, schema, web=True, timeout=None, effort="", records=None, access="chat", cwd=None, lean=False):
     """跑一次命令行(里面可以有多次工具调用)。返回 (结果 dict, 这次真正打开过的网址集合, {"steps": 工具调用次数, "secs": 用时})。"""
     began, steps = time.time(), 0
@@ -482,7 +542,7 @@ def call(key, cli, model, system, prompt, schema, web=True, timeout=None, effort
     reads, use = 0, _use()
     if not web or not cwd:  # 汇报、起草、传话:不给工具
         access = "chat"
-    own = Path(cwd) / "groupchat" / cli if access == "auto" and cli == "codex" else None
+    own = Path(cwd) / "groupchat" / cli if access == "auto" and cli in ("codex", "dsh") else None
     rec_env = {"CCNB_REC": f"{PORT}:{records}"} if records else {}
     rec_cmd = [sys.executable, str(ROOT / "groups_mcp.py")]
     opened, res, detail = set(), None, ""
@@ -553,6 +613,10 @@ def call(key, cli, model, system, prompt, schema, web=True, timeout=None, effort
                     use = _use(**{"in": (u.get("input_tokens") or 0) - (u.get("cached_input_tokens") or 0), "read": u.get("cached_input_tokens"), "out": u.get("output_tokens")})
                 elif ev.get("type") in ("error", "turn.failed"):
                     detail = str(ev.get("message") or (ev.get("error") or {}).get("message") or "")
+        elif cli == "dsh":
+            res, opened, steps, use, detail = _call_dsh(key, system, prompt, schema, model, effort, access,
+                                                       box if access == "chat" else own or Path(cwd), web, records, timeout)
+            code, err = 0, ""
         else:
             # agy 的无界面模式不能打开网页,只有 search_web;被拒绝的工具事件里也显示 DONE,所以一律不算打开过。
             # 提示词只能走命令行参数,Linux 单个参数上限 128 KB
@@ -679,7 +743,7 @@ LOOKUP = {"type": "array", "items": _obj({"op": {"type": "string", "enum": ["lis
                                           "kind": {"type": "string", "enum": ["sessions", "stars", "notes", "summaries", "groups"]},
                                           "id": _S, "query": _S, "start": {"type": "integer"}})}
 REPORT_SCHEMA = _obj({"report": _S})
-_PERSON = _obj({"name": _S, "cli": {"type": "string", "enum": ["claude", "codex", "agy"]}, "persona": _S})
+_PERSON = _obj({"name": _S, "cli": {"type": "string", "enum": list(CLI_LABEL)}, "persona": _S})
 _TASK = _obj({"title": _S, "owner": _S})
 DRAFT_SCHEMA = {
     "group": _obj({"name": _S, "goal": _S, "members": {"type": "array", "items": _S},
@@ -712,9 +776,10 @@ def build_system(p, g):
         f"跟进人是 {lead['name'] if lead else '没有'}。你可以加任务,可以改自己负责的或没人负责的任务;做完标 review 并把结论写进 note。"
     web = {"agy": "你可以用 search_web 搜索,但打不开网页:搜索结果只是摘要,引用时要说明没看过原页面。不要用别的工具。",
            "claude": "你可以搜索(WebSearch)和打开网页(WebFetch)。",
-           "codex": "你可以联网搜索和打开网页。"}[p["cli"]]
+           "codex": "你可以联网搜索和打开网页。",
+           "dsh": "你可以用 web_search 搜索、用 web_fetch 打开网页。"}[p["cli"]]
     if can_read(p, g):
-        how = ("在输出的 lookup 里写要查什么,程序替你查,最多三轮" if p["cli"] == "agy"
+        how = ("在输出的 lookup 里写要查什么,程序替你查,最多三轮" if p["cli"] in ("agy", "dsh")
                else "工具 list_records / search_records / read_record")
         web += (f"你还能查群主的记录({how}):{SCOPE_LABEL[g.get('records', 'project')]}的会话、收藏、笔记"
                 + ("、总结" if g.get("records") == "all" else "") + "和群聊。聊到项目现状、以前的结论时先去查,别让群主重复讲;引用时说清是哪条记录。"
@@ -728,6 +793,7 @@ def build_system(p, g):
         "claude": f"你在项目目录 {g['cwd']} 里,能用你自己的全部工具(读写文件、跑命令、skills、子代理)。新东西写到 groupchat/ 里;改已有文件、删东西、提交 git、装依赖、"
                   "跑很久或很占资源的任务,要群主在群里明确说了才做。做了什么如实说。",
         "codex": f"你能用自己的全部工具读整个项目 {g['cwd']}、跑命令;只能往 {own} 里写(沙箱限制)。跑很久或很占资源的任务要群主明确说了才做。做了什么如实说。",
+        "dsh": f"你能读取项目 {g['cwd']}、运行命令。只在 {g['cwd']}/groupchat/dsh 下写文件。",
         "agy": f"你在项目目录 {g['cwd']} 里,能读这个目录里面的文件(read_file、grep_search、list_dir;不许碰上级目录、~/.gemini、任何日志)和搜索;聊天记录已经全在下面,不用去找;不能跑命令、写文件、开网页,一试整次回答就作废。"}[p["cli"]]
     facts = f"""事实:
 - {web}
@@ -2094,7 +2160,7 @@ def _draft_job(d):
     roster = "\n".join(f"- {p['name']}({p['cli']}){':' + p['persona'][:120] if p['persona'] else ''}" for p in people())
     ask = {"group": "起草一个群:名字、目标、从已有人物里选成员(members 填名字),不够才在 new_people 里加新人物,tasks 一般给空数组,任务等聊起来再定;只有群主明确点了具体事项才列(owner 填名字或留空)。"
                     "成员合计 2~5 个。一般直接用已有人物就够。",
-           "person": "起草一个人物:名字(不超过 8 个字)、用哪个模型(claude / codex / agy)、人设(关注点、立场、说话方式,200 字以内;不要写成全能专家)。",
+           "person": "起草一个人物:名字(不超过 8 个字)、用哪个模型(claude / codex / agy / dsh)、人设(关注点、立场、说话方式,200 字以内;不要写成全能专家)。",
            "tasks": "给这个群拆 2~5 个任务,owner 填群成员的名字,没人合适就留空。"}[d["kind"]]
     ctx = f"已有人物:\n{roster}\n\n群主的要求:\n{d['hint']}"
     if d["kind"] == "group":
@@ -2106,7 +2172,7 @@ def _draft_job(d):
     elif d.get("person"):
         p = person(d["person"])
         ctx = f"在这个人物的基础上改:{json.dumps({k: p[k] for k in ('name', 'cli', 'persona')}, ensure_ascii=False)}\n" + ctx
-    system = ("你帮群主起草多模型群聊的设置,群主会审核后才生效。用简体中文。三个模型:claude、codex 能搜索和打开网页;agy(Gemini)只能搜索。"
+    system = ("你帮群主起草多模型群聊的设置,群主会审核后才生效。用简体中文。claude、codex、dsh 能搜索和打开网页;agy(Gemini)只能搜索。"
               "成员不能执行命令、不能读写文件,任务要是讨论和查资料能完成的。" + ask + " 只输出 JSON。")
     out, err = None, None
     try:
@@ -2330,7 +2396,7 @@ def overview():
     return {"groups": gs, "people": people(), "drafts": drafts(), "projects": cwds, "usage": usage_today(), "daily_total": daily_total(),
             "memories": memories(), "aux": aux(), "clis": [{"id": c, "label": CLI_LABEL[c], "auto": auto_label(c), "models": models(c), "efforts": efforts(c, ""),
                                               "available": bool(shutil.which(b))}
-                                             for c, b in (("claude", term.CC_BIN), ("codex", term.CODEX_BIN), ("agy", term.AGY_BIN))]}
+                                             for c, b in (("claude", term.CC_BIN), ("codex", term.CODEX_BIN), ("agy", term.AGY_BIN), ("dsh", dsh.BIN))]}
 
 
 def http_get(path, q):

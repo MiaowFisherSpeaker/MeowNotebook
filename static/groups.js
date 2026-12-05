@@ -437,7 +437,7 @@ function gSettings() {
     <label>汇报人<select name="reporter"><option value="">自动(Gemini)</option>${d.members.map(id => `<option value="${id}" ${d.reporter === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
     <label>共识(跟进人维护,你也能改)<textarea name="consensus" rows="2">${esc(d.consensus)}</textarea></label>
     <label>成员能查哪些记录(会话、收藏、笔记、群聊;只读)<select name="records">${Object.entries(G_REC).map(([k, v]) => `<option value="${k}" ${d.records === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <p class="muted">查到的原文会发给对应模型的厂商(Anthropic / OpenAI / Google)。权限设成“只聊”的人物查不了。</p>
+    <p class="muted">查到的原文会发给该人物配置的模型提供商。权限设成“只聊”的人物查不了。</p>
     <label>给成员看的项目文件(一行一个,相对项目目录;只读,内容会发给各家模型)<textarea name="files" rows="2" placeholder="README.md">${esc(d.files.join('\n'))}</textarea></label>
     <div class="btns"><button type="button" class="danger" id="g-del">删除群</button><span class="sp"></span><button class="primary">保存</button></div>`,
   f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value, minutes: f.minutes.value, claude_cap: f.claude_cap.value, lead_jobs: f.lead_jobs.value, accept: f.accept.value, records: f.records.value, consensus: f.consensus.value, gate: !!f.gate.value, ...(f.mode.value !== d.mode ? { mode: f.mode.value } : {}), lead: f.lead.value || null,

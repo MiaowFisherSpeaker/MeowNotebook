@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
+import dsh
 import term
 
 ROOT = Path(__file__).resolve().parent
@@ -255,6 +256,7 @@ class Bot:
 
 _state_lock = threading.Lock()
 RUNNING = {}  # pid → openid:正在处理 QQ 消息的 cc 进程(网页据此知道会话被 QQ 占用)
+DSH_RUNNING = {}  # openid → 正在处理 QQ 消息的 DSH 会话
 _bot = None
 _queues = {}  # openid → threading.Lock:同一个人的消息一条条处理
 _hooks = {"owner": lambda sid: None, "link": lambda sid: "", "group": None}
@@ -358,8 +360,8 @@ def _note_last(openid, msg_id, arrived):
     update_state(f)
 
 
-HELP = ("在 QQ 里直接和 cc 对话(回复可能要几十秒)。命令:\n"
-        "/new [目录]  开一个新会话(默认目录见配置)\n/where  当前会话和网页链接\n/stop  打断正在运行的回答\n"
+HELP = ("在 QQ 里和 Claude Code 或 DeepSeek Harness 对话。\n"
+        "/new [claude|dsh] [目录]  开新会话\n/where  当前会话和网页链接\n/stop  打断正在运行的回答\n"
         "/g 内容  传话给群聊(说清是哪个群;只发 /g 列出所有群)\n/help  本说明")
 
 
@@ -386,6 +388,12 @@ def handle_message(d):
         return reply(f"会话 {sid}\n目录 {user.get('cwd') or cfg.get('work_dir')}\n{_hooks['link'](sid)}"
                      if sid else "还没有会话,直接发消息就会开一个。")
     if text == "/stop":
+        if openid in DSH_RUNNING:
+            try:
+                dsh.rpc("session/cancel", {"sessionId": DSH_RUNNING[openid]})
+            except (KeyError, RuntimeError, ValueError) as exc:
+                return reply(str(exc) or "现在没有在运行的回答。")
+            return reply("已请求打断 DSH 回答。")
         pids = [p for p, o in dict(RUNNING).items() if o == openid]  # 拷一份:别的线程在增删 RUNNING
         for p in pids:
             try:
@@ -393,8 +401,13 @@ def handle_message(d):
             except OSError:
                 pass
         return reply("已打断。" if pids else "现在没有在运行的回答。")
-    if text.startswith("/new"):
-        cwd = text[4:].strip() or cfg.get("work_dir") or str(Path.home())
+    if text == "/new" or text.startswith("/new "):
+        args = text[4:].strip()
+        agent, _, path = args.partition(" ")
+        cli = user.get("cli") or cfg.get("cli") or "claude"
+        if agent in ("claude", "dsh"):
+            cli, args = agent, path.strip()
+        cwd = args or cfg.get("work_dir") or str(Path.home())
         cwd = str(Path(cwd).expanduser())
         if not os.path.isdir(cwd):
             return reply(f"目录不存在:{cwd}")
@@ -403,9 +416,9 @@ def handle_message(d):
             u = st.setdefault(openid, {})
             if u.get("sid"):
                 u.setdefault("past", []).append(u["sid"])
-            u.update(sid=None, cwd=cwd)
+            u.update(sid=None, cwd=cwd, cli=cli)
         update_state(f)
-        return reply(f"好的,下一条消息开始新会话(目录 {cwd})。")
+        return reply(f"下一条消息将用 {'DeepSeek Harness' if cli == 'dsh' else 'Claude Code'} 在 {cwd} 开新会话。")
     lock = _queues.setdefault(openid, threading.Lock())
     grp = _hooks["group"]
     if grp and text:  # 群聊:先补发没发出去的汇报,再看这条是不是给群的指令(不进 cc 会话)
@@ -418,7 +431,43 @@ def handle_message(d):
             if re.match(r"/(g|群)(\s|$)", text):
                 return reply("群指令出错了,到网页上看看。")
     with lock:  # 前一条还没回完就排队
-        _run_cc(openid, msg_id, text, cfg, reply)
+        current = load_state().get(openid, {})
+        cli = current.get("cli") or ("claude" if current.get("sid") else cfg.get("cli"))
+        runner = _run_dsh if cli == "dsh" else _run_cc
+        runner(openid, msg_id, text, cfg, reply)
+
+
+def _run_dsh(openid, msg_id, text, cfg, reply):
+    user = load_state().get(openid, {})
+    cwd = str(Path(user.get("cwd") or cfg.get("work_dir") or Path.home()).expanduser().resolve())
+    sid = user.get("sid")
+    try:
+        if not sid:
+            sid = dsh.create(cwd)
+            update_state(lambda st: st.setdefault(openid, {}).update(sid=sid, cwd=cwd, cli="dsh"))
+        snapshot = dsh.state(sid)
+        if snapshot["running"] or snapshot["queue"]:
+            return reply(f"DSH 会话正在处理其他消息，请稍后再发。\n{_hooks['link'](sid)}")
+        rid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meownotebook:qq:{msg_id}"))
+        DSH_RUNNING[openid] = sid
+        dsh.prompt(sid, f"{text}\n\n[{QQ_PROMPT}]", rid)
+        deadline = time.monotonic() + REPLY_WINDOW - 15
+        while time.monotonic() < deadline:
+            result = dsh.rpc("session/wait", {"sessionId": sid, "afterSeq": snapshot["cursor"], "timeoutMs": 5000, "maxMessages": 1})
+            reason, answer = dsh.turn_result(sid, rid, snapshot["cursor"])
+            if reason is not None:
+                if reason.get("kind") == "error":
+                    return reply((reason.get("error") or {}).get("message") or "DSH 回答失败。")
+                return reply(answer or ("已打断。" if reason.get("kind") == "aborted" else "回答为空。"))
+            if result["reason"] == "input-required":
+                return reply(f"DSH 正在等待确认或作答，请在 DSH Web 打开会话 {sid}。\n{_hooks['link'](sid)}")
+            if result["reason"] == "idle":
+                time.sleep(0.5)
+        return reply(f"本次回复等待超时，完整会话见 {_hooks['link'](sid)}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return reply(f"DSH 调用失败: {exc}")
+    finally:
+        DSH_RUNNING.pop(openid, None)
 
 
 def _run_cc(openid, msg_id, text, cfg, reply):

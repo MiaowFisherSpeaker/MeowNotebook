@@ -901,6 +901,8 @@ function renderHead() {
   resume.textContent = isDsh ? '复制会话 ID' : '复制 resume 命令';
   resume.title = isDsh ? '复制 DeepSeek Harness 会话 ID' : '复制恢复会话命令';
   if (isDsh) $('#s-actions [data-copy="notes"]').hidden = true;
+  $('#dsh-note').hidden = !isDsh || !meta.questions;
+  if (!$('#dsh-note').disabled) $('#dsh-note').textContent = note ? '重新生成整理版' : '生成整理版';
   const noteBtn = $('#tabs [data-tab=note]');
   noteBtn.disabled = !note;
   renderSendNote();
@@ -2431,9 +2433,11 @@ function renderSumForm() {
       <span class="seg"><button type="button" data-mode="day">某一天</button><button type="button" data-mode="range">一段时间</button></span>
       <input type="date" id="sum-from"><span id="sum-to-wrap">至 <input type="date" id="sum-to"></span>
       <span class="presets"><button type="button" data-preset="0">今天</button><button type="button" data-preset="1">昨天</button><button type="button" data-preset="7">近 7 天</button><button type="button" data-preset="30">近 30 天</button></span>
+      <select id="sum-engine" aria-label="总结模型"><option value="claude">Claude</option>${cliInfo('dsh')?.available ? '<option value="dsh">DeepSeek Harness</option>' : ''}</select>
       <button id="sum-go" type="submit">生成总结</button>
     </form><div id="sum-body"></div>`;
   $('#sum-topic').value = localGet('sum-topic', '');
+  $('#sum-engine').value = cliInfo('dsh')?.available ? localGet('sum-engine', cli.cur === 'dsh' ? 'dsh' : 'claude') : 'claude';
   $('#sum-from').value = $('#sum-to').value = isoDay(new Date());
   $('#sum-from').max = $('#sum-to').max = isoDay(new Date());
   setSumMode(sum.mode);
@@ -2448,10 +2452,11 @@ function renderSumForm() {
     e.preventDefault();
     const from = $('#sum-from').value, to = sum.mode === 'day' ? from : $('#sum-to').value;
     if (!from || !to) return toast('请选择日期');
-    const topic = $('#sum-topic').value.trim();
+    const topic = $('#sum-topic').value.trim(), engine = $('#sum-engine').value;
     localSet('sum-topic', topic);
+    localSet('sum-engine', engine);
     $('#sum-go').disabled = true;
-    const r = await post('/api/summaries', { topic, from, to }).catch(() => ({ error: '网络错误' }));
+    const r = await post('/api/summaries', { topic, from, to, engine }).catch(() => ({ error: '网络错误' }));
     $('#sum-go').disabled = false;
     if (r.error) return toast(r.error, 4000);
     location.hash = '#/summary/' + r.id;
@@ -2468,7 +2473,7 @@ function sumPicks(c) {
   if (!c.candidates?.length) return '';
   const rows = c.candidates.map(x => `<label class="sum-pick"><input type="checkbox" value="${esc(x.id)}"${x.picked ? ' checked' : ''}>
       <span class="topic">${esc(x.title)}</span><span class="st">${esc(x.cwd.split('/').pop())} · ${x.picked ? x.picked + '/' : ''}${x.turns} 问</span></label>`).join('');
-  return `<details class="proc sum-picks"><summary>纳入 ${c.sessions}/${c.candidates.length} 个会话${c.manual ? '(手动勾选)' : '(cc 按要求挑选)'}</summary>
+  return `<details class="proc sum-picks"><summary>纳入 ${c.sessions}/${c.candidates.length} 个会话${c.manual ? '(手动勾选)' : '(按要求挑选)'}</summary>
       ${rows}<div class="sum-actions"><span>勾选后重新生成会用这些会话在这段时间里的全部提问</span><span class="sp"></span>
       <button data-sum-redo="${c.id}">按勾选重新生成</button></div></details>`;
 }
@@ -2481,10 +2486,11 @@ function renderSumBody() {
   let cur = '';
   const c = sum.cur;
   if (c) {
-    const head = `<div class="sum-actions"><b>${esc(c.topic)}</b><span>${esc(sumSpan(c))} · ${c.sessions} 个会话 · ${c.turns} 问</span><span class="sp"></span>
+    const engine = c.engine === 'dsh' ? 'DeepSeek Harness' : 'Claude';
+    const head = `<div class="sum-actions"><b>${esc(c.topic)}</b><span>${esc(sumSpan(c))} · ${c.sessions} 个会话 · ${c.turns} 问 · ${engine}</span><span class="sp"></span>
       ${c.status === 'done' && state.qq?.enabled ? `<button data-sum-send="${c.id}" ${state.qq.can_send ? '' : 'disabled title="QQ 只允许在你给机器人发消息后 60 分钟内回复"'}>发送到 QQ</button>` : ''}
       <button class="danger" data-sum-del="${c.id}">删除</button></div>`;
-    cur = head + (c.status === 'running' ? `<div class="hint">${c.stage === 'filter' ? 'cc 正在按要求挑出相关的会话…' : 'cc 正在阅读挑出的问答并总结,通常要一两分钟…'}</div>`
+    cur = head + (c.status === 'running' ? `<div class="hint">${engine} ${c.stage === 'filter' ? '正在按要求挑出相关的会话…' : '正在总结问答…'}</div>`
       : c.status === 'error' ? `<div class="hint">生成失败:${esc(c.error || '')}</div>` : '')
       + sumPicks(c) + (c.status === 'done' ? `<div class="md">${renderMD(c.body)}</div>` : '');
   }
@@ -2500,7 +2506,7 @@ $('#article').addEventListener('click', async e => {
     const sessions = [...rd.closest('.sum-picks').querySelectorAll('input:checked')].map(x => x.value);
     if (!sessions.length) return toast('至少勾选一个会话');
     rd.disabled = true;
-    const r = await post('/api/summaries', { topic: c.topic, from: c.from, to: c.to, sessions }).catch(() => ({ error: '网络错误' }));
+    const r = await post('/api/summaries', { topic: c.topic, from: c.from, to: c.to, sessions, engine: c.engine }).catch(() => ({ error: '网络错误' }));
     rd.disabled = false;
     if (r.error) return toast(r.error, 4000);
     location.hash = '#/summary/' + r.id;
@@ -2562,11 +2568,28 @@ document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click'
   const m = state.data?.meta; if (!m) return;
   const cwd = (m.cwd || '').replace(/'/g, "'\\''");
   const text = b.dataset.copy === 'resume'
-    ? (cwd ? `cd '${cwd}' && ` : '') + `${resumeCmd(m.cli)} ${m.id}`
+    ? (m.cli === 'dsh' ? m.id : (cwd ? `cd '${cwd}' && ` : '') + `${resumeCmd(m.cli)} ${m.id}`)
     : `/qa-notes ${m.id}`;
   try { await navigator.clipboard.writeText(text); toast('已复制: ' + text); }
   catch { prompt('复制下面的命令', text); }
 }));
+$('#dsh-note').addEventListener('click', async () => {
+  const sid = state.data?.meta.id, button = $('#dsh-note');
+  if (!sid || button.disabled) return;
+  const url = `/api/dsh/${sid}/note`;
+  button.disabled = true; button.textContent = '正在整理…';
+  try {
+    let result = await post(url, {});
+    while (result.status === 'running') {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      result = await api(url);
+    }
+    if (result.error) return toast(result.error, 4500);
+    if (state.sid === sid) { state.tab = 'note'; await loadSession(true); }
+    toast('整理版已生成');
+  } catch { toast('无法读取整理进度，请稍后再试', 3500); }
+  finally { button.disabled = false; button.textContent = state.data?.note ? '重新生成整理版' : '生成整理版'; }
+});
 // ---------- 布局:面板(会话 / 文件 / 终端)放在左 / 右 / 底三个停靠区,拖标题移动,同一区的多个面板变成标签页 ----------
 const narrow = matchMedia('(max-width: 900px)');
 const PANELS = {

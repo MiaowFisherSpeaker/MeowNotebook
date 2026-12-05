@@ -62,7 +62,7 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
   cc 向你提问时(可能一次几个问题、可能多选)同样点选项;想自己写答案就直接在输入框里输入发送。
 - 终端默认收起,点输入框右下的"打开终端"或 Ctrl/⌘+J 打开:那就是 cc 的真实终端,和本机终端完全同步。
 - 侧栏项目名右边的 **new**:在这个目录开一个新 cc。
-- 侧栏顶部的 **Claude / Codex / Antigravity** 标签:每个命令行的会话分开列,不混在一起;标签上是会话数,
+- 侧栏顶部的 **Claude / Codex / Antigravity / DeepSeek Harness** 标签按工具列出会话和数量，
   有会话在回答 / 在等你选择时亮一个点。选中哪个,项目上的 new 就用它打开(同样以 bypass 模式运行);
   只有其他命令行会话的项目收在列表底下的"其他项目"里,也能直接 new。运行中的会话标着"回答中 / 等你选择 / 运行中"。
   群聊生成的记录、Group Chat 工作区和 `.cache` 目录下的会话从 Notebook 会话列表和搜索中排除。
@@ -80,6 +80,30 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
   - **agy**:读取 Antigravity CLI 本机保存的问答,使用会话标题或第一条提问。历史会话可以搜索、收藏和用
     `agy --resume` 继续。Linux 上的运行中终端会自动关联到对应的会话标签。问答里的本地文件链接在 Notebook
     中打开预览,网页链接用浏览器打开。
+  - **DSH**:从侧栏 **DeepSeek Harness** 标签进入。用项目旁的 **new** 或 **从目录新建 DSH 会话** 开始，
+    可以导入历史、续聊、排队、引导、中断、发图片、换模型及思考强度。`/status` 显示该会话的状态和 token 用量。
+    权限确认、Agent 提问、文件上传和插件管理在 **打开 DSH Web** 里处理。
+
+### DeepSeek Harness（可选）
+
+适配版本为 `@deepseek-ai/dsh@0.2.2-rc.5`。需要 Node.js ≥ 24.9，以及读取压缩历史用的 `zstd` 命令。
+
+```bash
+npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+python3 dsh.py serve
+```
+
+`dsh.py serve` 启动监听在 `127.0.0.1:3080` 的官方 DSH Web，并把启动令牌存进 `~/.dsh/meownotebook-web-token`。
+在 Notebook 的 DSH 标签页点击 **打开 DSH Web**，或从 [Notebook 登录入口](http://localhost:8765/dsh) 打开。
+这两个入口会用服务当前的启动令牌登录 DSH Web。进入后可在模型设置里登录 DeepSeek 或添加 API Key。远程浏览器需要转发
+`8765` 和 `3080`，桌面客户端可自动转发 DSH 端口。[DeepSeek Harness 官方仓库](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5)
+
+`DSH_HOME` 可指定 DSH 资料目录，`DSH_BIN` 可指定可执行文件。两个服务需使用相同的 `DSH_HOME`、`CCNB_DSH_PORT`
+和 `CCNB_DSH_TOKEN_FILE`（使用默认值时无需设置）。Notebook 通过只读方式读取 DSH 记录。
+
+- DSH 历史可搜索、收藏和导出。点 **生成整理版** 用 DSH 写笔记，在总结页也能选择 DSH 来生成总结。
+- 群聊人物的模型可选 DeepSeek Harness。群聊调用保留权限设置、查记录和用量统计。
+- 如已配置 QQ 机器人，发 `/new dsh [目录]` 可切到 DSH，发 `/new claude [目录]` 可切回 Claude Code。
 
 ### ⚠ 必看
 
@@ -90,7 +114,7 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
 
 ### 群聊
 
-左边图标栏的"群聊"(`#/g`)是单独的一页,和会话完全分开:Claude / Codex / Gemini(agy)在群里自己聊,你是群主。
+左边图标栏的"群聊"(`#/g`)是单独的一页。Claude、Codex、Gemini(agy) 和 DeepSeek Harness 都可以作为群成员，你是群主。
 
 - **按项目分组**:项目就是工作目录,每个项目里可以建多个群;人物是全局的,一个人可以进多个群。
 - **自由聊**:没有固定分工,每个成员自己决定说话还是跳过。你说一句话后默认最多发言 12 次就休息,
