@@ -45,6 +45,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import ProxyHandler, build_opener
 
 import agy_history
+import dsh
 import groups
 import qqbot
 import quota
@@ -162,7 +163,7 @@ def excluded_workspace(cwd):
 
 
 def excluded_session(meta):
-    return excluded_workspace(meta.get("cwd")) or bool(meta.get("_group_prompt"))
+    return excluded_workspace(meta.get("cwd")) or bool(meta.get("_group_prompt") or meta.get("_dsh_subagent"))
 
 
 class SessionParser:
@@ -401,6 +402,10 @@ def is_agy(path):
     return path.parent == agy_history.HOME / "conversations"
 
 
+def is_dsh(path):
+    return path.parent == dsh.LINKS
+
+
 def sync_codex_links(force=False):
     """让 data/codex/ 里的软链接和 codex 的记录一一对应:新会话加上,删掉 / 归档的去掉。最多 5 秒一次。"""
     with _codex_sync_lock:
@@ -574,11 +579,112 @@ class AgyParser(SessionParser):
             raise OSError(f"无法读取 Antigravity 会话 {self.path.name}") from e
 
 
+class DshParser(SessionParser):
+    """DSH 的事件日志保留人工消息、工具记录和同一轮的引导。"""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.meta.update(cli="dsh", usage={}, parent=None)
+        self.turn_open = False
+        self.has_question = False
+        self.compressed = path.resolve().suffix == ".zstd"
+
+    def can_resume(self, st):
+        return not self.compressed and self.path.resolve().suffix != ".zstd" and super().can_resume(st)
+
+    def feed(self):
+        if not self.compressed:
+            return super().feed()
+        with subprocess.Popen(["zstd", "-dc", "--", str(self.path.resolve())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            for line in proc.stdout:
+                if line.endswith(b"\n"):
+                    self._line(line, 0)
+        if not self.meta["started"]:
+            raise OSError(f"无法解压 DeepSeek Harness 会话 {self.path.name}")
+
+    def _refs(self, parts):
+        ids = []
+        for p in parts:
+            ref = p.get("attachment") if isinstance(p, dict) and p.get("type") == "image" else None
+            if isinstance(ref, dict) and ref.get("attachmentId"):
+                ids.append(len(self.images))
+                self.images.append(ref)
+        return ids
+
+    def _line(self, raw, offset):
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(line, dict):
+            return
+        kind = line.get("type")
+        meta = self.meta
+        if kind == "session":
+            meta.update(cwd=line.get("cwd"), started=dsh.iso(line.get("createdAt")), parent=line.get("parentSession"))
+            meta["_dsh_subagent"] = line.get("origin") == "subagent" or bool(line.get("delegationDepth"))
+            return
+        data = line.get("data")
+        if not isinstance(data, dict):
+            return
+        ts = dsh.iso(line.get("time"))
+        if kind == "session/title" and data.get("title"):
+            meta["ai_title"] = data["title"]
+        elif kind == "turn/start":
+            self.turn_open, self.has_question = True, False
+        elif kind == "user/message" and (data.get("source") or {}).get("kind") == "user":
+            parts = data.get("content") or []
+            text, refs = dsh.part_text(parts), self._refs(parts)
+            if not text:
+                text = "(图片)" if refs else "\n".join(p["attachment"]["name"] for p in parts
+                    if p.get("type") == "file" and (p.get("attachment") or {}).get("name"))
+            if not text:
+                return
+            if self.turn_open and self.has_question and self.cur is not None:
+                self.cur["follows"].append({"q": text, "ts": ts, "at": len(self.cur["texts"]), "q_images": refs})
+            else:
+                self._new_turn("question", text, ts)
+                self.cur["q_images"].extend(refs)
+                self._first_question(text, compact=True)
+                self.has_question = True
+            meta["updated"] = ts or meta["updated"]
+        elif kind == "assistant/message" and self.cur is not None:
+            msg = data.get("message") or {}
+            parts = msg.get("content") or []
+            text, reasoning = dsh.part_text(parts), dsh.part_text(parts, "reasoning")
+            if text:
+                self.cur["texts"].append(text)
+            if reasoning:
+                self.cur["reasoning"] = [*self.cur.get("reasoning", ()), reasoning]
+            for name, n in (data.get("usage") or {}).items():
+                if isinstance(n, (int, float)):
+                    meta["usage"][name] = meta["usage"].get(name, 0) + n
+            meta["updated"] = ts or meta["updated"]
+        elif kind == "tool/call" and self.cur is not None:
+            self.cur["tools"] += 1
+        elif kind == "tool/result" and self.cur is not None:
+            self.cur["images"].extend(self._refs((data.get("message") or {}).get("content") or []))
+        elif kind == "turn/end":
+            reason = data.get("reason") or {}
+            if self.has_question and self.cur is not None and reason.get("kind") in ("error", "aborted"):
+                error = reason.get("error") or {}
+                self.cur["notes"].append(("DSH: " + (error.get("message") or reason.get("message") or "回答失败"))
+                                          if reason["kind"] == "error" else "⏹ 用户中断")
+            self.turn_open, self.has_question = False, False
+
+    def result(self):
+        meta, turns = super().result()
+        meta["usage"] = dict(meta["usage"])
+        return meta, turns
+
+
 def parser_for(path):
     if is_fork_file(path):
         return ForkParser(path)
     if is_agy(path):
         return AgyParser(path)
+    if is_dsh(path):
+        return DshParser(path)
     return CodexParser(path) if is_codex(path) else SessionParser(path)
 
 
@@ -651,6 +757,9 @@ def _base64_blocks(obj):
 
 def read_image(path, ref):
     """按 parse_session 记下的位置取回一张图片:(类型, 二进制)。"""
+    if is_dsh(path):
+        res = dsh.rpc("session/attachment", {"sessionId": path.stem, "attachment": ref})
+        return ref["mediaType"], base64.b64decode(res["data"])
     mt, offset, j = ref
     with open(path, "rb") as f:
         f.seek(offset)
@@ -675,6 +784,7 @@ def _file_key(path, st=None):
 
 def _turns_size(turns):
     return sum(len(t["q"] or "") + sum(map(len, t["texts"])) + sum(map(len, t["notes"])) + 200
+               + sum(map(len, t.get("reasoning", ())))
                + sum(len(x["q"]) for x in t.get("follows", ())) for t in turns)
 
 
@@ -718,7 +828,7 @@ _meta_saved = 0.0
 
 
 def _code_stamp():
-    stamps = (Path(source).stat() for source in (__file__, agy_history.__file__))
+    stamps = (Path(source).stat() for source in (__file__, agy_history.__file__, dsh.__file__))
     return "2-" + "-".join(f"{st.st_mtime_ns}-{st.st_size}" for st in stamps)
 
 
@@ -796,6 +906,10 @@ def find_session(sid):
     p = session_index().by_id.get(sid)
     if p and p.exists():
         return p
+    if dsh.ID.fullmatch(sid or ""):
+        p = dsh.LINKS / f"{sid}.jsonl"
+        if p.exists() and visible_record(p):
+            return p
     for p in PROJECTS.glob(f"*/{sid}.jsonl"):  # 索引建立之后才出现的会话
         if visible_record(p):
             return p
@@ -867,7 +981,7 @@ def session_index():
             return _index[2]
     files = []
     sync_codex_links()
-    for p in [*PROJECTS.glob("*/*.jsonl"), *CODEX_LINKS.glob("*.jsonl"), *agy_history.files()]:
+    for p in [*PROJECTS.glob("*/*.jsonl"), *CODEX_LINKS.glob("*.jsonl"), *agy_history.files(), *dsh.session_files()]:
         try:
             st = p.stat()
         except OSError:
@@ -1064,6 +1178,8 @@ def codex_holders():
 def session_owner(path, terms=None):
     """不是网页能接管的(cc 启动的 tmux 终端之外的)、正在使用这个会话的 cc 进程,没有则 None。
     同一条接续链上的会话算同一个(cc 接续时会换新 id)。"""
+    if is_dsh(path):
+        return None  # DSH Web owns the writer lease and arbitrates all attached clients.
     if is_agy(path):
         pid = agy_history.active_sessions().get(path.stem)
         if pid and not any(pid in _proc_tree(t["pid"]) for t in (terms if terms is not None else term.list_sessions())
@@ -3348,9 +3464,11 @@ def cmd_qq(args):
 
 def cmd_list(args):
     for p in all_session_files():
-        if args.project and project_dir_for(args.project) != p.parent or successor(p):
+        if successor(p):
             continue
         s = session_summary(p)
+        if args.project and s["cwd"] != str(Path(args.project).expanduser().resolve()):
+            continue
         if s["questions"]:
             ts = datetime.fromtimestamp(s["mtime"], timezone.utc).astimezone().strftime("%m-%d %H:%M")
             flag = ("● " if s["active"] else "  ") + ("✎" if s["noted"] else " ")
