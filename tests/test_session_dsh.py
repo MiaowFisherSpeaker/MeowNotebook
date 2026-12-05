@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import ccnb
 import dsh
@@ -62,3 +62,20 @@ class DshHistoryTest(unittest.TestCase):
             dsh.prompt("session-example", "Continue", "retry-id", "steer")
         rpc.assert_called_once_with("session/prompt", {"sessionId": "session-example", "requestId": "retry-id",
                                                        "mode": "steer", "content": [{"type": "text", "text": "Continue"}]})
+
+    def test_create_uses_workspace_for_canonical_project_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(project, target_is_directory=True)
+            with (patch.object(dsh, "rpc", side_effect=[{"workspace": {"workspaceId": "project-id"}},
+                                                        {"sessionId": "session-example"}]) as rpc,
+                  patch.object(dsh.uuid, "uuid4", return_value="example"),
+                  patch.object(dsh, "sessions") as sessions):
+                self.assertEqual(dsh.create(alias), "session-example")
+            self.assertEqual(rpc.call_args_list, [call("workspace/create", {"path": str(project.resolve())}),
+                                                  call("session/create", {"workspaceId": "project-id",
+                                                                          "sessionId": "session-example"})])
+            sessions.assert_called_once_with(force=True)

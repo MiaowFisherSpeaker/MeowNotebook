@@ -82,6 +82,7 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
     中打开预览,网页链接用浏览器打开。
   - **DSH**:从侧栏 **DeepSeek Harness** 标签进入。用项目旁的 **new** 或 **从目录新建 DSH 会话** 开始，
     可以导入历史、续聊、排队、引导、中断、发图片、换模型及思考强度。`/status` 显示该会话的状态和 token 用量。
+    同一目录的新会话会归到 DSH Web 的同一个工作区。
     权限确认、Agent 提问、文件上传和插件管理在 **打开 DSH Web** 里处理。
 
 ### DeepSeek Harness（可选）

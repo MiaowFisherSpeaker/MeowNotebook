@@ -121,7 +121,10 @@ def state(sid):
 
 
 def create(cwd):
-    sid = rpc("session/create", {"cwd": cwd, "sessionId": "session-" + str(uuid.uuid4())})["sessionId"]
+    path = str(Path(cwd).expanduser().resolve())
+    workspace = rpc("workspace/create", {"path": path})["workspace"]
+    sid = rpc("session/create", {"workspaceId": workspace["workspaceId"],
+                                 "sessionId": "session-" + str(uuid.uuid4())})["sessionId"]
     sessions(force=True)
     return sid
 
