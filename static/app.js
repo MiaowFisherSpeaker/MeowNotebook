@@ -361,7 +361,7 @@ function renderCli() {
   const stat = id => {
     const ss = state.sessions.filter(x => sessCli(x) === id);
     const run = ss.filter(x => x.running), scr = run.map(x => tv.bySid.get(x.id)?.screen).filter(Boolean);
-    return { n: ss.filter(x => x.questions || x.running).length, run: run.length, wait: scr.some(x => x.menu), busy: scr.some(x => x.busy) };
+    return { n: ss.filter(x => x.questions || x.running).length, run: run.length, wait: scr.some(x => x.menu), busy: scr.some(x => x.busy) || run.some(x => x.busy) };
   };
   setHTML(box, list.map(x => {
     const st = stat(x.id), on = x.id === cli.cur;
@@ -487,13 +487,15 @@ function renderSessions() {
       `${esc(name.slice(cut) || name)}</span><button class="proj-new" title="用 ${esc(label)} 在这个项目里新开会话">new</button></div>`;
   }).join('') : '';
   const empty = kw ? '<div class="hint">没有匹配的会话</div>' : `<div class="hint sm">还没有 ${esc(label)} 的会话。<br>在下面的项目上点 new 开一个。</div>`;
-  $('#sessions').innerHTML = (html || empty) + other;
+  const start = cli.cur === 'dsh' && !kw && cliInfo('dsh')?.available
+    ? '<div class="proj other"><button class="proj-new" data-dsh-new>从目录新建 DSH 会话</button><button class="proj-new" data-dsh-web>打开 DSH Web</button></div>' : '';
+  $('#sessions').innerHTML = start + (html || empty) + other;
 }
 // 运行中的会话:看它的终端画面,标出在回答 / 在等你选择 / 空闲(多个会话同时跑时一眼看出该去哪个)
 function statusBadge(s) {
   const scr = tv.bySid.get(s.id)?.screen;
   if (scr?.menu) return '<span class="badge wait" title="弹着菜单或在问你问题">等你选择</span>';
-  if (scr?.busy) return '<span class="badge busy">回答中</span>';
+  if (scr?.busy || s.busy) return '<span class="badge busy">回答中</span>';
   return '<span class="badge run">运行中</span>';
 }
 
@@ -514,13 +516,18 @@ $('#src-filter').addEventListener('click', e => {
 });
 
 $('#sessions').addEventListener('click', async e => {
+  if (e.target.closest('[data-dsh-web]')) return openDshWeb();
   const nb = e.target.closest('.proj-new');
   if (nb) {  // 在这个项目目录新开一个 cc,打开它的会话页,底部就是它的输入框
     e.stopPropagation();
+    const cwd = nb.hasAttribute('data-dsh-new') ? prompt('输入 DSH 会话的项目绝对路径', state.data?.meta.cwd || '')?.trim()
+      : nb.closest('.proj').dataset.cwd;
+    if (!cwd) return;
     nb.disabled = true;
-    const r = await post('/api/terms/new', { cwd: nb.closest('.proj').dataset.cwd }).catch(() => ({ error: '网络错误' }));
+    const r = await post('/api/terms/new', { cwd, cli: cli.cur }).catch(() => ({ error: '网络错误' }));
     nb.disabled = false;
     if (r.error) return toast(r.error);
+    if (r.warning) toast(r.warning, 3500);
     await loadTerms();
     if (r.sid) { location.hash = '#/s/' + r.sid; if (narrow.matches) showSide(false); }
     if (r.cli === 'codex' && !panelShown('terminal')) showPanel('terminal');
@@ -828,6 +835,15 @@ async function loadSession(force = false, poll = false) {
   if (state.data && !r.error && JSON.stringify(state.data.owner ?? null) !== JSON.stringify(r.owner ?? null)) {
     state.data.owner = r.owner; syncDock();
   }
+  if (state.data && r.dsh && r.unchanged) {
+    const active = !!r.dsh.running;
+    const wasActive = state.data.active;
+    state.data.dsh = r.dsh;
+    state.data.active = active;
+    if (active !== wasActive && state.data.turns.length && shownTab() === 'raw')
+      patchSession(new Set([state.data.turns.length]), state.data.turns.length);
+    else syncDock();
+  }
   if (r.unchanged) return;
   if (r.delta && v !== (state.version || '')) return loadSession();
   // 这个会话已在新会话里继续(从 agent 视图重新进入时 cc 会换新 id)→ 跳到最新的那个
@@ -841,7 +857,7 @@ async function loadSession(force = false, poll = false) {
     for (const t of r.turns) turns[t.n - 1] = t;
     const redraw = new Set(r.turns.map(t => t.n));
     if (old.length) redraw.add(old[old.length - 1].n);  // 原来的最后一轮:"回答生成中…"可能要撤掉
-    state.data = { ...state.data, meta: r.meta, active: r.active, turns };
+    state.data = { ...state.data, meta: r.meta, active: r.active, turns, ...(r.dsh ? { dsh: r.dsh } : {}) };
     state.version = r.version;
     patchSession(redraw, old.length);
   } else {
@@ -881,6 +897,10 @@ function renderHead() {
   ].join(''));
   // 新终端分配了真实会话 ID 后,才有可以复制的命令
   $('#s-actions').querySelectorAll('[data-copy]').forEach(b => { b.hidden = !!fk || (!!state.data.pending && !!meta.cli && meta.cli !== 'claude'); });
+  const isDsh = meta.cli === 'dsh', resume = $('#s-actions [data-copy="resume"]');
+  resume.textContent = isDsh ? '复制会话 ID' : '复制 resume 命令';
+  resume.title = isDsh ? '复制 DeepSeek Harness 会话 ID' : '复制恢复会话命令';
+  if (isDsh) $('#s-actions [data-copy="notes"]').hidden = true;
   const noteBtn = $('#tabs [data-tab=note]');
   noteBtn.disabled = !note;
   renderSendNote();
@@ -1024,7 +1044,7 @@ function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.leng
     let body = '', at = 0;
     fl.forEach((x, k) => {
       body += seg(t.texts.slice(at, x.at), showProc) +
-        `<div class="q follow" id="t${t.n}-${k + 1}"><div class="lab"><span>#${t.n}-${k + 1} 追问</span><span>${fmtTime(x.ts)}</span></div><div class="md">${renderMD(x.q)}</div></div>`;
+        `<div class="q follow" id="t${t.n}-${k + 1}"><div class="lab"><span>#${t.n}-${k + 1} 追问</span><span>${fmtTime(x.ts)}</span></div><div class="md">${renderMD(x.q)}</div>${sid && x.q_images?.length ? imgGrid(sid, x.q_images) : ''}</div>`;
       at = x.at;
     });
     body += seg(t.texts.slice(at), showProc);
@@ -1039,7 +1059,8 @@ function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.leng
       ${t.texts.length || t.notes.length || t.images?.length || fl.length || pending ? `<div class="a">
         <div class="lab"><span>答</span>${t.tools ? `<span>${t.tools} 次工具调用</span>` : ''}</div>
         ${body}
-        ${sid && t.images?.length ? `<details class="proc imgsec"><summary>cc 查看的图片 ${t.images.length} 张</summary>${imgGrid(sid, t.images)}</details>` : ''}
+        ${sid && t.images?.length ? `<details class="proc imgsec"><summary>工具图片 ${t.images.length} 张</summary>${imgGrid(sid, t.images)}</details>` : ''}
+        ${t.reasoning?.length ? `<details class="proc"${showProc ? ' open' : ''}><summary>思考 ${t.reasoning.length} 段</summary>${t.reasoning.map(n => `<div class="md">${renderMD(n)}</div>`).join('')}</details>` : ''}
         ${t.notes.map(n => `<div class="md">${renderMD(n)}</div>`).join('')}
         ${pending ? '<div class="pending">回答生成中…</div>' : ''}
       </div>` : ''}
@@ -1303,7 +1324,7 @@ async function loadTerms() {
 const resumeCmd = (cli = state.data?.meta.cli) => ({ codex: 'codex resume', agy: 'agy --resume' })[cli] || 'cc --resume';
 function syncDock() {
   requestAnimationFrame(layoutMap);
-  const idle = !state.data || !!state.data.meta?.fork || $('#view').classList.contains('stars') || $('#view').classList.contains('file');  // 支线只读,没有终端
+  const idle = !state.data || !!state.data.meta?.fork || state.data.meta?.cli === 'dsh' || $('#view').classList.contains('stars') || $('#view').classList.contains('file');
   if (dock.classList.contains('idle') !== idle) { dock.classList.toggle('idle', idle); renderZones(); }
   if (idle) { dock.classList.remove('on'); setZoneInfo(); renderComposer(); return detachTerm(); }
   const t = tv.bySid.get(state.data.meta.id);
@@ -1336,6 +1357,8 @@ function syncDock() {
 // cc 正在回答时:发出的消息先排队(等它答完依次发,列在输入框上方);排队的每条可以"引导"(马上插进当前回答)、编辑、删掉。
 // 撤回 / 编辑的消息回到输入框;输入框里已经有字时放进草稿箱,不覆盖正在写的东西。
 const cm = { sid: null, sending: false, err: '', sentAt: 0, note: '', queue: [], drafts: [] };
+const dshImages = new Map();
+const dshImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 // cc 提问(AskUserQuestion)时的特殊项:"Type something" = 自己填答案(用下面的输入框);[ ] / [✔] = 多选题
 const FREE_RE = /^(\d+\.\s+)?(\[.\]\s+)?Type something/i, MULTI_RE = /^(\d+\.\s+)?\[.\]/;
 const CM_PH = '给 cc 发消息…(Enter 发送,Shift+Enter 换行)';
@@ -1387,13 +1410,20 @@ function renderComposer() {
     cmText.value = localGet(draftKey(sid), ''); cmAutosize();
     loadQueue(sid);
   }
-  const t = tv.bySid.get(sid), scr = t?.screen;
+  const t = tv.bySid.get(sid), ds = state.data.dsh;
+  const scr = ds ? { busy: ds.running, ready: ds.online } : t?.screen;
   const tcli = t?.cli || state.data.meta.cli || 'claude', who = cliName(tcli);
   const canSteer = tcli === 'claude' || !!cliInfo(tcli)?.steer;
   const owner = !t && !state.data.pending && state.data.owner;
-  const blocked = !!owner && !owner.job;
+  const blocked = (!!owner && !owner.job) || (ds && (!ds.online || ds.pending?.length));
+  if (ds?.queue) cm.queue = ds.queue;
   cmText.disabled = blocked;
   $('#cm-send').disabled = blocked || cm.sending;
+  $('#cm-add-image').hidden = !ds;
+  $('#cm-add-image').disabled = blocked || cm.sending;
+  const images = $('#cm-images'), selected = ds ? (dshImages.get(sid) || []) : [];
+  images.hidden = !selected.length;
+  setHTML(images, selected.map((file, i) => `<button type="button" data-remove-image="${i}" title="移除 ${esc(file.name)}"${cm.sending ? ' disabled' : ''}>${esc(file.name)} ×</button>`).join(''));
   $('#cm-stop').hidden = !scr?.busy;
   const busy = !!scr?.busy && !scr?.menu;  // 回答中:发出去的消息先排队,要插进当前回答就点排队那条的"引导"
   cm.canSteer = busy && canSteer && !blocked; cm.who = who;
@@ -1404,17 +1434,19 @@ function renderComposer() {
   renderModelChip();
   const st = $('#cm-status');
   let msg, warn = false;
-  if (blocked) { msg = esc(owner.message); warn = true; }
+  if (blocked) { msg = esc(ds ? (ds.error || 'DSH 正在等你确认或作答，请打开 DSH Web。') : owner.message); warn = true; }
   else if (cm.sending) msg = '发送中…';
   else if (cm.err) { msg = esc(cm.err); warn = true; }
-  else if (!t) msg = owner?.job ? '发送后接入 cc 后台会话' : `未运行 · 发送第一条消息时以 <code>${resumeCmd()}</code> 在后台启动 ${esc(who)}`;
   else if (scr?.menu) { msg = `${esc(who)} 在等你选择 ↑`; warn = true; }
   else if (scr?.busy) msg = `<span class="dot live"></span>${esc(who)} 正在回答 · 发出的消息先排队` + (canSteer ? ',点排队那条的"引导"可以马上插进当前回答' : '');
   else if (cm.sentAt && Date.now() - cm.sentAt < 6000) msg = esc(cm.note || '已发送');
+  else if (ds) msg = 'DSH · 可以发送消息';
+  else if (!t) msg = owner?.job ? '发送后接入 cc 后台会话' : `未运行 · 发送第一条消息时以 <code>${resumeCmd()}</code> 在后台启动 ${esc(who)}`;
   else if (scr && !scr.ready) msg = `${esc(who)} 还没准备好(启动中?)`;
   else msg = `<span class="dot live"></span>运行中 · ${esc(t.name)}`;
   st.innerHTML = msg; st.classList.toggle('warn', warn); st.title = st.textContent;
-  $('#cm-term').textContent = panelShown('terminal') ? '收起终端' : '打开终端';
+  $('#cm-term').textContent = ds ? '打开 DSH Web' : panelShown('terminal') ? '收起终端' : '打开终端';
+  $('#cm-term').title = ds ? '在 DSH Web 中使用模型设置、权限确认和插件' : '打开 / 收起终端(Ctrl/⌘+J)';
   const menu = scr?.menu, mel = $('#cm-menu');
   const free = menu ? menu.options.findIndex(o => FREE_RE.test(o.text)) : -1;
   const multi = !!menu?.options.some(o => MULTI_RE.test(o.text));
@@ -1686,13 +1718,18 @@ function renderQueue() {
   const who = cm.who || 'cc';
   setHTML(q, `<div class="qh">排队中 ${cm.queue.length} 条 · ${esc(who)} 答完后按顺序发送</div>` + cm.queue.map((it, i) =>
     `<div class="qit" data-id="${esc(it.id)}"><span class="qn">#${i + 1}</span><span class="qt">${esc(it.text)}</span>` +
-    (cm.canSteer ? `<button class="qb steer" data-act="steer" title="不等了:马上插进 ${esc(who)} 正在进行的回答">引导</button>` : '') +
-    `<button class="qb" data-act="edit" title="拿回输入框修改(输入框里有字时放进草稿箱)">✎</button>` +
-    `<button class="qb" data-act="cancel" title="删掉这条(文字回到输入框;输入框里有字时放进草稿箱)">✕</button></div>`).join(''));
+    (cm.canSteer && !it.steering ? `<button class="qb steer" data-act="steer" title="不等了:马上插进 ${esc(who)} 正在进行的回答">引导</button>` : '') +
+    (it.attachments ? '<button class="qb" data-act="drop" title="删除这条待发消息及附件">✕</button>' :
+      `<button class="qb" data-act="edit" title="拿回输入框修改(输入框里有字时放进草稿箱)">✎</button>` +
+      '<button class="qb" data-act="cancel" title="撤回到输入框或草稿箱">✕</button>') + '</div>').join(''));
 }
 async function loadQueue(sid) {
   const r = await api(`/api/queue/${sid}`).catch(() => null);
-  if (r && cm.sid === sid) { cm.queue = r.queue || []; renderComposer(); }
+  if (r && !r.error && cm.sid === sid) {
+    cm.queue = r.queue || [];
+    if (state.data?.dsh) state.data.dsh.queue = cm.queue;
+    renderComposer();
+  }
 }
 async function loadDrafts() {
   const r = await api('/api/drafts').catch(() => null);
@@ -1721,13 +1758,18 @@ $('#cm-queue').addEventListener('click', async e => {
   const r = await post(`/api/queue/${sid}/${steer ? 'steer' : 'remove'}`, { id }).catch(() => null);
   b.disabled = false;
   if (!r || r.error) return toast(r?.error || '网络错误', 2500);
-  if (cm.sid === sid) { cm.queue = r.queue; renderComposer(); }
+  if (cm.sid === sid) {
+    cm.queue = r.queue;
+    if (state.data?.dsh) state.data.dsh.queue = cm.queue;
+    renderComposer();
+  }
   if (!r.item) return toast('这条刚刚已经发出去了', 2500);
   if (steer) {
     toast(r.steered ? '已插进当前回答(引导)' : '已发送', 1800);
     loadTerms(); setTimeout(loadTerms, 1500);
     return;
   }
+  if (b.dataset.act === 'drop') return toast('已删除待发消息');
   returnText(r.item.text, b.dataset.act === 'edit' ? '要编辑' : '撤回');
 });
 $('#cm-pop-ok').addEventListener('click', () => { $('#cm-pop').hidden = true; cmText.focus(); });
@@ -1801,18 +1843,30 @@ $('#cm-save').addEventListener('click', async () => {
 
 async function sendMsg(mode = 'queue') {
   const text = cmText.value;
-  if (!text.trim() || cm.sending || !state.data || cmText.disabled) return;
-  if (await slashIntercept(text)) return;  // /model、/effort 由网页处理(只对这个会话),不原样发给命令行
+  if (cm.sending || !state.data || cmText.disabled) return;
   const sid = state.data.meta.id, id = crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now();
+  const files = state.data.dsh ? (dshImages.get(sid) || []) : [];
+  if (!text.trim() && !files.length) return;
+  if (!files.length && await slashIntercept(text)) return;
   cm.sending = true; cm.err = ''; renderComposer();
   let r = null;
+  let images;
+  try {
+    images = await Promise.all(files.map(file => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ mediaType: file.type, name: file.name, data: reader.result.split(',', 2)[1] });
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    })));
+  } catch { cm.sending = false; renderComposer(); return toast('无法读取图片', 3000); }
   for (let i = 0; i < 3 && !r; i++) {  // 网络断了就用同一个 id 重发:服务器认得,不会输入两遍
     r = await api(`/api/sessions/${sid}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, id, mode }) }, 45000).catch(() => null);
+      body: JSON.stringify({ text, id, mode, images }) }, 45000).catch(() => null);
     if (!r) await new Promise(ok => setTimeout(ok, 1000 * (i + 1)));
   }
   cm.sending = false;
   if (r && !r.error) {
+    dshImages.delete(sid);
     if (cmText.value === text) { cmText.value = ''; cmAutosize(); }
     clearTimeout(cmSaveT); localSet(draftKey(sid), cmText.value);  // 先取消还没写的草稿,免得发完又把旧内容写回去
     cm.sentAt = Date.now(); cm.err = '';
@@ -1823,7 +1877,9 @@ async function sendMsg(mode = 'queue') {
       if (shownTab() !== 'raw') { state.tab = 'raw'; renderSession(); }  // 去看原始问答,新的一问会出现在最后
       $('#main').scrollTop = $('#main').scrollHeight;
     }
-    loadTerms(); setTimeout(loadTerms, 1500); setTimeout(renderComposer, 6500);
+    if (state.data?.meta.id === sid && state.data.dsh) loadSession(false, true);
+    else { loadTerms(); setTimeout(loadTerms, 1500); }
+    setTimeout(renderComposer, 6500);
   } else cm.err = r?.error || '网络不通,消息没有送出(草稿还在,稍后再发)';
   if (state.data?.meta.id === sid) renderComposer();
 }
@@ -1836,7 +1892,39 @@ cmText.addEventListener('keydown', e => {
 });
 $('#cm-send').addEventListener('click', () => sendMsg('queue'));
 $('#cm-stop').addEventListener('click', () => { cm.sentAt = 0; cmKeys({ keys: ['Escape'] }); });
-$('#cm-term').addEventListener('click', () => showPanel('terminal', true));
+function addDshImages(files) {
+  if (state.data?.meta.cli !== 'dsh' || cm.sending || cmText.disabled || !files.length) return;
+  const selected = [...(dshImages.get(cm.sid) || []), ...files];
+  if (selected.some(file => !dshImageTypes.has(file.type))) return toast('图片支持 PNG、JPEG、WebP 和 GIF', 2500);
+  if (selected.length > 4 || selected.reduce((total, file) => total + file.size, 0) > 6 * 1024 * 1024)
+    return toast('最多 4 张图片，合计 6 MB', 2500);
+  dshImages.set(cm.sid, selected);
+  renderComposer();
+}
+$('#cm-add-image').addEventListener('click', () => $('#cm-image-input').click());
+$('#cm-image-input').addEventListener('change', e => { addDshImages([...e.target.files]); e.target.value = ''; });
+cmText.addEventListener('paste', e => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (state.data?.meta.cli !== 'dsh' || !files.length || !files.every(file => dshImageTypes.has(file.type))) return;
+  e.preventDefault(); addDshImages(files);
+});
+$('#cm-images').addEventListener('click', e => {
+  const button = e.target.closest('[data-remove-image]');
+  if (!button) return;
+  const files = dshImages.get(cm.sid).filter((_, i) => i !== +button.dataset.removeImage);
+  if (files.length) dshImages.set(cm.sid, files); else dshImages.delete(cm.sid);
+  renderComposer();
+});
+async function openDshWeb() {
+  if (!shell) {
+    window.open('/dsh', '_blank', 'noopener');
+    return;
+  }
+  const result = await post('/api/dsh/web', {}).catch(() => ({ error: '网络错误' }));
+  if (result.error) return toast(result.error, 3500);
+  location.assign(result.url);
+}
+$('#cm-term').addEventListener('click', () => state.data?.meta.cli === 'dsh' ? openDshWeb() : showPanel('terminal', true));
 $('#cm-menu').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.i != null) cmKeys({ choose: +b.dataset.i });
@@ -2918,7 +3006,7 @@ document.addEventListener('visibilitychange', () => {
 const tick = { n: 0, full: Date.now() };
 setInterval(() => {
   if (document.hidden || (eco() && ++tick.n % 2)) return;
-  if (!live.ok && (state.data?.active || tv.name)) loadSession(false, true);
+  if (state.data?.meta.cli === 'dsh' || (!live.ok && (state.data?.active || tv.name))) loadSession(false, true);
   if (!live.ok) loadTerms();
 }, 3000);
 setInterval(() => {
@@ -2957,10 +3045,10 @@ if (shell) {
   // 链接写服务器上的端口号:客户端会换成实际转发到的本机端口,再交给系统浏览器
   const autoList = () => !auto ? (shell.fw.length ? `<div class="sub2">自动转发</div><ul><li><span class="nm">${esc(why)}</span></li></ul>` : '') : `<div class="sub2">自动转发(终端里的程序开了端口就会出现)</div>` + (auto.length ? `<ul>${auto.map(f =>
     `<li><span class="k">自动</span><span>${f.local}${f.local !== f.remote ? ' → ' + f.remote : ''}</span><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>` +
-    `<a href="http://localhost:${f.remote}/" target="_blank">打开</a></li>`).join('')}</ul>` : '<ul><li><span class="nm">现在没有</span></li></ul>');
+    `<a href="http://localhost:${f.remote}/" data-remote-port="${f.remote}" target="_blank">打开</a></li>`).join('')}</ul>` : '<ul><li><span class="nm">现在没有</span></li></ul>');
   const draw = () => { pop.innerHTML = `<div class="t"><span class="dot live"></span>${esc(shell.srv || location.host)}</div>
     <div class="sub2">桌面客户端 ${esc(shell.v)} · ${esc(shell.ch)} · ${shell.fw.length ? 'SSH 端口转发(ssh -L)' : '直接打开网址'}</div>
-    ${shell.fw.length ? `<ul>${shell.fw.map((f, i) => `<li><span class="k">${i ? '转发' : '网页'}</span><span>${f.local} → ${esc(f.host)}:${f.remote}</span>${i ? `<a href="http://localhost:${f.local}/" target="_blank">打开</a>` : ''}</li>`).join('')}</ul>` : ''}
+    ${shell.fw.length ? `<ul>${shell.fw.map((f, i) => `<li><span class="k">${i ? '转发' : '网页'}</span><span>${f.local} → ${esc(f.host)}:${f.remote}</span>${i ? `<a href="http://localhost:${f.local}/" data-remote-port="${f.remote}" target="_blank">打开</a>` : ''}</li>`).join('')}</ul>` : ''}
     ${autoList()}
     ${shell.home ? '<button class="go btn-primary" id="conn-home">切换服务器 / 管理转发</button>' : ''}`; };
   draw();
@@ -2981,7 +3069,11 @@ if (shell) {
     if (!auto) draw();
   });
   document.addEventListener('pointerdown', e => { if (!e.target.closest('#conn-pop, #conn-btn')) pop.hidden = true; });
-  pop.addEventListener('click', e => { if (e.target.closest('#conn-home')) location.href = shell.home; });
+  pop.addEventListener('click', e => {
+    if (e.target.closest('#conn-home')) location.href = shell.home;
+    const port = e.target.closest('[data-remote-port]')?.dataset.remotePort;
+    if (+port === cliInfo('dsh')?.port) { e.preventDefault(); openDshWeb(); }
+  });
 }
 // ---------- 悬浮球:到服务器的延迟、三个 agent 的额度 ----------
 const ball = { el: $('#ball'), pop: $('#ball-pop'), rtt: [], agents: null, timer: 0, pingT: 0, pinging: false, fast: 0 };

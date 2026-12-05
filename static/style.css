@@ -641,6 +641,9 @@ button.primary:hover { filter: brightness(1.07); color: #fff; }
 button.primary:disabled, .cm-btns button:disabled { opacity: .45; cursor: default; filter: none; }
 .cm-foot { display: flex; align-items: center; gap: 8px; padding: 4px 4px 0; font-size: 12px; color: var(--muted); min-height: 20px; }
 .cm-foot .sp { flex: 1; }
+#cm-images { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 4px 6px; }
+#cm-images[hidden] { display: none; }
+#cm-images button { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 模型 · 强度按钮(输入框底栏左边) */
 #cm-model.chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: 12px;
   color: var(--text); background: var(--card); border: 1px solid var(--line-2); }

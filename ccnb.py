@@ -1658,10 +1658,10 @@ CLI_PREFS = ROOT / "data" / "cli.json"
 def cli_prefs():
     """{"cli", "effort": {cli: 级别}, "model": {cli: 模型}}。没设过的用 term.DEFAULTS(cc:Opus 5.5 + medium)。"""
     d = _read_json(CLI_PREFS, {})
-    cli = d.get("cli") if d.get("cli") in term.CLIS else term.DEFAULT_CLI
+    cli = d.get("cli") if d.get("cli") in term.CLI_IDS else term.DEFAULT_CLI
     out = {"cli": cli}
     for key in ("effort", "model"):
-        v = {k: x for k, x in (d.get(key) or {}).items() if k in term.CLIS and isinstance(x, str)}
+        v = {k: x for k, x in (d.get(key) or {}).items() if k in term.CLI_IDS and isinstance(x, str)}
         for k, dft in term.DEFAULTS.items():
             v.setdefault(k, dft.get(key) or "")
         out[key] = {k: x for k, x in v.items() if x}  # "" = 明确选了"跟随命令行自己的默认"
@@ -1714,6 +1714,7 @@ CODEX_COMMANDS = [
     ("/review", "审查代码改动"), ("/diff", "看 git 改动"), ("/mention", "提到某个文件"), ("/permissions", "权限设置"),
     ("/mcp", "看 MCP 工具"), ("/quit", "退出 codex"),
 ]
+DSH_COMMANDS = [("/model", "换模型"), ("/effort", "换思考强度"), ("/status", "看会话状态和令牌用量")]
 
 
 def _skill_desc(f):
@@ -1731,7 +1732,8 @@ def _skill_desc(f):
 
 def slash_commands(cli, cwd=None):
     """[{name, desc}]:命令行自带的常用命令,cc 还有用户 / 项目里的 skill 和自定义命令。"""
-    out = [{"name": n, "desc": d} for n, d in (CODEX_COMMANDS if cli == "codex" else CLAUDE_COMMANDS if cli == "claude" else [])]
+    commands = {"codex": CODEX_COMMANDS, "claude": CLAUDE_COMMANDS, "dsh": DSH_COMMANDS}
+    out = [{"name": n, "desc": d} for n, d in commands.get(cli, ())]
     if cli != "claude":
         return out
     seen = {x["name"] for x in out}
@@ -1746,8 +1748,40 @@ def slash_commands(cli, cwd=None):
     return out
 
 
+def dsh_row(sid):
+    """A writable DSH session can be either materialized or still blank on the server."""
+    if not dsh.ID.fullmatch(sid or ""):
+        return None
+    path = dsh.LINKS / f"{sid}.jsonl"
+    row = dsh.sessions().get(sid) if path.exists() or sid.startswith("session-") else None
+    if path.exists() and visible_record(path):
+        return {"cwd": cached_meta(path)["cwd"], **(row or {})}
+    if row and row.get("blank") and not excluded_workspace(row.get("cwd")):
+        return row
+    return None
+
+
+def dsh_view(sid):
+    try:
+        s = dsh.state(sid)
+        return {"online": True, "running": s["running"], "pending": s.get("pendingInput") or [], "queue": dsh.queue_items(s)}
+    except (RuntimeError, ValueError) as exc:
+        return {"online": False, "error": str(exc)}
+
+
 def session_cli_info(sid):
     """输入框要的东西:这个会话的命令行、能选的模型 / 强度、现在用的模型 / 强度、斜杠命令候选。"""
+    if dsh_row(sid):
+        prefs = cli_prefs()
+        try:
+            catalog = dsh.model_catalog()
+            selected, models = dsh.selection(sid), dsh.models(catalog)
+        except (ValueError, RuntimeError):
+            selected, models = {}, []
+        return {"cli": "dsh", "running": True, "models": models, "efforts": [],
+                "model": dsh.model_id(selected), "effort": selected.get("reasoningEffort"),
+                "default_model": prefs["model"].get("dsh"), "default_effort": prefs["effort"].get("dsh"),
+                "commands": slash_commands("dsh"), "info_cmds": ["/status"]}
     terms = link_terms(term.list_sessions())
     sid = _agy_aliases.get(sid, sid)
     t = next((t for t in terms if (t["sid"] or t["launch_sid"]) == sid), None)
@@ -1765,6 +1799,22 @@ def session_cli_info(sid):
 
 
 def session_info_command(sid, cmd):
+    if dsh_row(sid):
+        if cmd != "/status":
+            raise ValueError("DeepSeek Harness 支持 /status")
+        path = find_session(sid)
+        info = session_cli_info(sid)
+        snapshot = dsh.state(sid)
+        items = [{"k": "状态", "v": "回答中" if snapshot["running"] else "空闲"}]
+        for key, val in (("模型", info["model"]), ("思考强度", info["effort"])):
+            if val:
+                items.append({"k": key, "v": val})
+        usage = cached_meta(path).get("usage", {}) if path else {}
+        for key, label in (("inputTokens", "输入 token"), ("outputTokens", "输出 token"),
+                           ("cacheReadTokens", "缓存读取 token"), ("reasoningTokens", "思考 token")):
+            if key in usage:
+                items.append({"k": label, "v": str(usage[key])})
+        return {"cmd": cmd, "items": items, "text": "\n".join(f"{i['k']} {i['v']}" for i in items)}
     name = running_term(sid)
     if not name:
         raise ValueError("会话没在运行:先发一条消息或在终端里启动,再看这些信息")
@@ -1775,6 +1825,10 @@ def set_session_model(sid, model=None, effort=None):
     """输入框里换模型 / 思考强度:只对这个会话。同时记成这个命令行新会话的默认(和 cc 自己的 /model 一样会记住)。
     cc 在运行:走它的 /model 菜单(按 s = 只用于本会话);codex 在运行:带着新参数 codex resume 重启这个会话;
     没在运行:下次在网页上启动时用。"""
+    if dsh_row(sid):
+        selected = dsh.selection(sid, model, effort)
+        set_cli_prefs({"cli": "dsh", "model": dsh.model_id(selected), "effort": selected.get("reasoningEffort")})
+        return {"ok": True, "applied": "now"}
     info = session_cli_info(sid)
     cli = info["cli"]
     if cli not in ("claude", "codex"):
@@ -1857,6 +1911,8 @@ def _write_json(path, data):
 
 
 def queue_items(sid):
+    if dsh_row(sid):
+        return dsh.queue_items(dsh.state(sid))
     with _qlock:
         return _read_json(QUEUE, {}).get(_agy_aliases.get(sid, sid), [])
 
@@ -1879,6 +1935,8 @@ def _queue_edit(sid, fn):
 
 def queue_remove(sid, qid):
     """撤回 / 编辑排队的一条:从队列里拿出来,文字交还给网页。已经发出去了返回 None。"""
+    if dsh_row(sid):
+        return dsh.update_queue(sid, qid, "remove")
     def fn(items):
         for i, it in enumerate(items):
             if it["id"] == qid:
@@ -1890,6 +1948,8 @@ def queue_remove(sid, qid):
 def queue_steer(sid, qid):
     """排队的一条不等了:cc 正在回答就马上插进当前回答(引导),已经空闲就直接发。
     和 queue_worker 一样在锁里从队列拿出来,谁先拿到谁发,不会发两遍;没送进去就放回原位。"""
+    if dsh_row(sid):
+        return dsh.update_queue(sid, qid, "steer")
     name = running_term(sid)
     if not name:
         raise ValueError("cc 没在运行")
@@ -1995,9 +2055,14 @@ def drafts_op(b):
     return {"draft": res, "drafts": ds}
 
 
-def send_message(sid, text, mid, mode="send"):
+def send_message(sid, text, mid, mode="send", images=()):
     """网页输入框发来的消息:输进这个会话的 cc(没在运行就先 --resume 启动)。
     mode: send = 直接发;queue = cc 在回答(或已有排队)时排队,否则直接发;steer = cc 在回答时插进当前回答,否则直接发。"""
+    if dsh_row(sid):
+        dsh.prompt(sid, text, mid, "steer" if mode == "steer" else "queue", images)
+        return {"ok": True, "steered": mode == "steer"}
+    if images:
+        raise ValueError("这个输入框的图片附件适用于 DeepSeek Harness")
     if mid:
         with _sent_lock:
             if mid in _sent:
@@ -2042,6 +2107,11 @@ def send_message(sid, text, mid, mode="send"):
 
 def session_keys(sid, body):
     """输入框上的按钮:停止(Esc)、选菜单项。只对已在运行的 cc。"""
+    if dsh_row(sid):
+        if body.get("keys") != ["Escape"]:
+            raise ValueError("请在 DeepSeek Harness Web 里处理这个交互")
+        dsh.rpc("session/cancel", {"sessionId": sid})
+        return {"ok": True}
     name = running_term(sid)
     if not name:
         raise ValueError("cc 没在运行")
@@ -2685,14 +2755,20 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             m = re.fullmatch(r"/api/sessions/([\w-]+)/continue", u.path)
             if m:
+                if dsh_row(m.group(1)):
+                    return self._json({"cli": "dsh", "sid": m.group(1)})
                 name = continue_session(m.group(1))
                 return self._json({"term": name})
+            if u.path == "/api/dsh/web":
+                self._body()
+                return self._json({"url": dsh.web_url()})
             m = re.fullmatch(r"/api/sessions/([\w-]+)/send", u.path)
             if m:
                 b = self._body()
                 mid = str(b.get("id") or "")
                 mode = b.get("mode") if b.get("mode") in ("send", "queue", "steer") else "send"
-                return self._json(send_message(m.group(1), str(b.get("text") or ""), mid if re.fullmatch(r"[\w-]{8,64}", mid) else None, mode))
+                return self._json(send_message(m.group(1), str(b.get("text") or ""),
+                                               mid if re.fullmatch(r"[\w-]{8,64}", mid) else None, mode, b.get("images") or ()))
             m = re.fullmatch(r"/api/queue/([\w-]+)/(remove|steer)", u.path)
             if m:
                 fn = queue_remove if m.group(2) == "remove" else queue_steer
@@ -2735,6 +2811,19 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("需要绝对路径")
                 prefs = cli_prefs()
                 cli = b.get("cli") or prefs["cli"]
+                if cli == "dsh":
+                    cwd = str(Path(cwd).resolve())
+                    if not os.path.isdir(cwd) or excluded_workspace(cwd):
+                        raise ValueError("请选择有效的 Notebook 项目目录")
+                    sid = dsh.create(cwd)
+                    model, effort = prefs["model"].get(cli), prefs["effort"].get(cli)
+                    warning = None
+                    if model or effort:
+                        try:
+                            dsh.selection(sid, model, effort)
+                        except (RuntimeError, ValueError) as exc:
+                            warning = str(exc)
+                    return self._json({"sid": sid, "cli": cli, "warning": warning})
                 name = term.new_session(cwd, cli=cli, effort=prefs["effort"].get(cli), model=prefs["model"].get(cli))
                 t = next((t for t in term.list_sessions() if t["name"] == name), None)
                 return self._json({"term": name, "sid": t and t["launch_sid"], "cli": cli})
@@ -2788,6 +2877,22 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/events":
             page = q.get("page", [""])[0]
             return self._events(page if re.fullmatch(r"[\w-]{8,64}", page) else None)
+        if u.path == "/dsh":
+            site = self.headers.get("Sec-Fetch-Site")
+            if site not in (None, "none", "same-origin") and (
+                    self.headers.get("Sec-Fetch-Mode") != "navigate" or self.headers.get("Sec-Fetch-User") != "?1"):
+                return self.send_error(403)
+            try:
+                url = dsh.web_url()
+            except RuntimeError as exc:
+                return self._json({"error": str(exc)}, 503)
+            self.send_response(303)
+            self.send_header("Location", url)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         try:
             if u.path == "/api/stars":
                 return self._json({"stars": migrate_stars()})
@@ -2822,7 +2927,10 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/quota":
                 return self._json(quota.get())
             if u.path == "/api/ports":  # 桌面客户端用:自动转发
-                return self._json({"ports": listening_ports()})
+                ports = listening_ports()
+                if dsh.TOKEN_FILE.is_file() and not any(p["port"] == dsh.PORT for p in ports):
+                    ports.append({"port": dsh.PORT, "host": "127.0.0.1", "name": "DeepSeek Harness"})
+                return self._json({"ports": ports})
             if u.path == "/api/cli":
                 return self._json(cli_state())
             m = re.fullmatch(r"/api/sessions/([\w-]+)/cli", u.path)
@@ -2844,6 +2952,7 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/sessions":
                 terms = link_terms(term.list_sessions())
                 running = {t["sid"] or t["launch_sid"]: t["name"] for t in terms}
+                dsh_sessions = dsh.sessions()
                 items = []
                 for t in terms:  # 刚启动、还没提问的会话也列出来
                     sid = t["sid"] or t["launch_sid"]
@@ -2860,8 +2969,21 @@ class Handler(SimpleHTTPRequestHandler):
                         continue
                     if s["questions"]:
                         s["running"] = running.get(s["id"])
+                        if s["cli"] == "dsh":
+                            row = dsh_sessions.get(s["id"], {})
+                            s["running"] = bool(row.get("agentAvailable"))
+                            s["busy"] = bool(row.get("running"))
                         s["forks"] = session_forks(p)
                         items.append(s)
+                known = {s["id"] for s in items}
+                for sid, row in dsh_sessions.items():
+                    cwd = row.get("cwd")
+                    if sid not in known and row.get("blank") and not excluded_workspace(cwd):
+                        mt = (row.get("updatedAt") or 0) / 1000
+                        items.append({"id": sid, "title": "DeepSeek Harness 新会话", "cwd": cwd or str(Path.home()),
+                                      "first_q": "", "cli": "dsh", "questions": 0, "started": None, "updated": None,
+                                      "mtime": mt, "active": bool(row.get("running")), "noted": False,
+                                      "running": True, "busy": bool(row.get("running"))})
                 return self._json({"sessions": items, "terms": terms, "excluded": sorted(session_index().excluded),
                                    "now": time.time(), "qq": qqbot.info()})
             m = re.fullmatch(r"/api/session/([\w-]+)", u.path)
@@ -2870,7 +2992,17 @@ class Handler(SimpleHTTPRequestHandler):
             if m:
                 sid = m.group(1)
                 p = find_session(sid)
+                snapshot = dsh_view(sid) if (p and is_dsh(p)) else None
                 if not p or not cached_meta(p)["questions"]:
+                    row = dsh_row(sid) if p is None or is_dsh(p) else None
+                    if row and row.get("blank"):
+                        snapshot = snapshot or dsh_view(sid)
+                        if q.get("v", [""])[0] == "pending-dsh":
+                            return self._json({"unchanged": True, "version": "pending-dsh", "dsh": snapshot})
+                        return self._json({"pending": True, "active": snapshot.get("running", False), "version": "pending-dsh",
+                                           "note": None, "turns": [], "dsh": snapshot,
+                                           "meta": {"id": sid, "title": "DeepSeek Harness 新会话", "cwd": row.get("cwd"),
+                                                    "cli": "dsh", "questions": 0, "started": None, "updated": None}})
                     terms = link_terms(term.list_sessions())
                     if sid in _agy_aliases:
                         return self._json({"moved": _agy_aliases[sid]})
@@ -2886,16 +3018,17 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"moved": latest.stem})
                 note = find_note(p)
                 mtime, fingerprint = _file_key(p)
-                stamp = fingerprint if is_agy(p) else mtime
+                stamp = fingerprint if is_agy(p) or is_dsh(p) else mtime
                 version = f"{stamp}-{note['mtime'] if note else 0}"
                 have = q.get("v", [""])[0]
                 owner = session_owner(p)
+                extra = {"dsh": snapshot} if snapshot is not None else {}
                 if have == version:
-                    return self._json({"unchanged": True, "version": version, "owner": owner})
+                    return self._json({"unchanged": True, "version": version, "owner": owner, **extra})
                 meta, turns = cached_parse(p)
                 meta = {k: v for k, v in meta.items() if k != "_images"}
-                res = {"meta": meta, "version": version, "active": time.time() - mtime / 1e9 < ACTIVE_SECONDS,
-                       "owner": owner, "via": session_summary(p)["via"]}
+                active = bool(snapshot.get("running")) if snapshot is not None else time.time() - mtime / 1e9 < ACTIVE_SECONDS
+                res = {"meta": meta, "version": version, "active": active, "owner": owner, "via": session_summary(p)["via"], **extra}
                 changed = changed_turns(p, have, version, turns)
                 if changed is not None:  # 进行中的会话:只回变化的轮次,前端只重画这些
                     return self._json({**res, "delta": True, "count": len(turns), "turns": changed})

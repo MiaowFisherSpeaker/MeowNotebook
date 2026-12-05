@@ -25,6 +25,7 @@
     <symbol id="i-cli-claude" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-cli-codex" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.5 5.5l-3 13"/></symbol>
     <symbol id="i-cli-agy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 20 19H4Z"/><circle cx="12" cy="14" r="2"/></symbol>
+    <symbol id="i-cli-dsh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13c4 1 7-1 9-6 1 5 4 6 9 4-1 5-5 8-10 8-4 0-7-2-8-6Z"/><path d="M7.5 14h.1"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></symbol>
     <symbol id="i-plug" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0Z"/><path d="M12 16v5"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></symbol>
@@ -92,6 +93,7 @@
       <div id="cm-menu" hidden></div>
       <div id="cm-sg" hidden role="listbox"></div>
       <div id="cm-info" hidden></div>
+      <div id="cm-images" hidden></div>
       <div class="cm-box">
         <textarea id="cm-text" rows="1" placeholder="给 cc 发消息…(Enter 发送,Shift+Enter 换行)" enterkeyhint="send"></textarea>
         <div class="cm-btns">
@@ -100,6 +102,8 @@
         </div>
       </div>
       <div class="cm-foot"><button id="cm-model" class="chip" hidden title="模型和思考强度(只对这个会话;也可以输入 /model、/effort)"></button><span id="cm-status"></span><span class="sp"></span>
+        <input id="cm-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <button id="cm-add-image" class="link" hidden>加图片</button>
         <button id="cm-save" class="link" title="把输入框里的内容存进草稿箱,清空输入框">存草稿</button>
         <button id="cm-drafts" class="link" title="草稿箱">草稿箱</button>
         <button id="cm-term" class="link" title="打开 / 收起终端(Ctrl/⌘+J)">终端</button></div>

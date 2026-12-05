@@ -23,6 +23,8 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 
+import dsh
+
 ROOT = Path(__file__).resolve().parent
 SOCKET = "ccnb"
 TMUX_CONF = ROOT / "tmux.conf"
@@ -68,6 +70,7 @@ CLIS = {
             "marker": ">", "prompt": ">", "steer": None, "busy": ["esc to interrupt", "esc to stop"]},
 }
 DEFAULT_CLI = "claude"
+CLI_IDS = (*CLIS, "dsh")
 # 模型:claude 的固定几个(和它 /model 菜单里的名字一样);codex 的读它自己的模型缓存;agy 暂不列
 CLAUDE_MODELS = [("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"),
                  ("claude-fable-5-2", "Fable 5.2"), ("claude-haiku-5-5", "Haiku 5.5")]
@@ -79,6 +82,11 @@ def models(cli):
     """[{id, label, efforts, default_effort}]"""
     if cli == "claude":
         return [{"id": m, "label": lab, "efforts": EFFORTS, "default_effort": None} for m, lab in CLAUDE_MODELS]
+    if cli == "dsh":
+        try:
+            return dsh.models()
+        except (ValueError, RuntimeError):
+            return []
     if cli == "codex":
         try:
             ms = json.loads((CODEX_HOME / "models_cache.json").read_text())
@@ -131,6 +139,8 @@ def cli_info():
         efforts, default, model = codex_efforts() if k == "codex" else (EFFORTS, None, None)
         out.append({"id": k, "label": c["label"], "short": c["short"], "available": bool(shutil.which(c["bin"])),
                     "efforts": efforts, "default_effort": default, "model": model, "steer": bool(c["steer"])})
+    out.append({"id": "dsh", "label": "DeepSeek Harness", "short": "dsh", "available": bool(shutil.which(dsh.BIN)),
+                "efforts": [], "default_effort": None, "model": None, "steer": True, "port": dsh.PORT})
     return out
 
 
