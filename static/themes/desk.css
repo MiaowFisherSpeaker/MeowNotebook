@@ -1,0 +1,78 @@
+/* 案头 · Codex */
+:root[data-skin="desk"] {
+  --bg: #eef2ef;
+  --panel: #f4f7f4;
+  --rail: #183d3a;
+  --card: #fff;
+  --line: #d2dfd8;
+  --line-2: #bacdc3;
+  --text: #1c3431;
+  --muted: #4d6760;
+  --accent: #1c685a;
+  --accent-soft: #d8ebe1;
+  --hover: #e3ece6;
+  --q-bg: #e3ede7;
+  --q-line: #c9ded2;
+  --code-bg: #eaf1ec;
+  --shadow: 0 4px 18px -8px rgba(15, 55, 43, .24);
+  --skin-content-width: 990px;
+  --skin-text-size: 15px;
+  --skin-text-line: 1.65;
+  --skin-turn-space: 20px;
+  --skin-radius: 5px;
+}
+
+:root[data-skin="desk"][data-scheme="dark"] {
+  --bg: #14201e;
+  --panel: #192725;
+  --rail: #0f1c1a;
+  --card: #1d2c29;
+  --line: #2d433c;
+  --line-2: #3e5b50;
+  --text: #e4eee8;
+  --muted: #adc4ba;
+  --accent: #8bceb9;
+  --accent-soft: #29483d;
+  --hover: #284039;
+  --q-bg: #203830;
+  --q-line: #355749;
+  --code-bg: #14231e;
+  --shadow: 0 4px 18px -8px rgba(0, 0, 0, .5);
+  --skin-primary-ink: #112b24;
+}
+
+:root[data-skin="desk"] #rail .logo,
+:root[data-skin="desk"] #rail .rb { color: #b8d8ce; }
+:root[data-skin="desk"] #rail .rb:is(.on, :hover) {
+  background: #295650; color: #f5fff9;
+}
+:root[data-skin="desk"] #rail .rb.on::before { background: #91d5be; }
+:root[data-skin="desk"] #cli-tabs { background: var(--panel); }
+:root[data-skin="desk"] :is(.rb, .ztab, .proj-list .sess, .tb) { border-radius: var(--skin-radius); }
+:root[data-skin="desk"] .proj-list { border-left-width: 1px; }
+:root[data-skin="desk"] .proj-list .sess { padding-block: 4px; }
+:root[data-skin="desk"] #tabbar { padding-block: 5px; }
+:root[data-skin="desk"] #tabbar .tb { border-bottom: 1px solid transparent; margin-bottom: 0; }
+:root[data-skin="desk"] #tabbar .tb.on { border-color: var(--line-2); background: var(--card); }
+:root[data-skin="desk"] .head #title { font-weight: 660; }
+
+:root[data-skin="desk"] #article .turn {
+  border: 1px solid var(--line); border-radius: var(--skin-radius); background: var(--card);
+}
+:root[data-skin="desk"] #article .turn > .q {
+  border: 0; border-radius: var(--skin-radius) var(--skin-radius) 0 0;
+  border-bottom: 1px solid var(--q-line); padding: 10px 16px;
+}
+:root[data-skin="desk"] #article .turn > .a {
+  border: 0; margin: 0; padding: 14px 16px;
+}
+:root[data-skin="desk"] #article .turn .lab > span:first-child {
+  color: var(--accent); font-weight: 700;
+}
+:root[data-skin="desk"] #article .turn > .fork-card { margin: 8px 12px; }
+:root[data-skin="desk"] #composer .cm-box { border-radius: var(--skin-radius); }
+:root[data-skin="desk"] #composer .cm-btns button { border-radius: var(--skin-radius); }
+
+@media (max-width: 640px) {
+  :root[data-skin="desk"] #article .turn > :is(.q, .a) { padding-inline: 12px; }
+}

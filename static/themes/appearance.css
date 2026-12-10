@@ -1,0 +1,62 @@
+/* Themes opt into these knobs without changing the classic stylesheet. */
+:root:is([data-skin], [data-width], [data-density]) #view:not(.file, .stars, .summary) :is(#article, #composer > *) {
+  max-width: var(--reading-width, var(--skin-content-width, 920px));
+}
+:root:is([data-skin], [data-density]) #view:not(.file, .stars, .summary) #article {
+  font-size: var(--reading-size, var(--skin-text-size, 15px));
+  line-height: var(--reading-line, var(--skin-text-line, 1.7));
+}
+:root:is([data-skin], [data-density]) #view:not(.file, .stars, .summary) #article .turn {
+  margin-bottom: var(--reading-turn-space, var(--skin-turn-space, 30px));
+}
+@media (min-width: 901px) {
+  :root[data-skin] #content:has(> #toc:empty) + #composer { padding-left: 28px; }
+}
+:root[data-width="narrow"] { --reading-width: 620px; }
+:root[data-width="wide"] { --reading-width: 1200px; }
+:root[data-density="compact"] { --reading-size: 14px; --reading-line: 1.55; --reading-turn-space: 16px; }
+:root[data-density="relaxed"] { --reading-size: 16px; --reading-line: 1.85; --reading-turn-space: 38px; }
+:root[data-accent][data-scheme] {
+  --accent: var(--chosen-accent);
+  --accent-soft: color-mix(in srgb, var(--chosen-accent) 14%, var(--card));
+  --skin-primary-ink: #fff;
+}
+:root[data-accent][data-scheme="dark"] {
+  --accent: var(--chosen-accent-light);
+  --accent-soft: color-mix(in srgb, var(--chosen-accent-light) 20%, var(--card));
+  --skin-primary-ink: #18171b;
+}
+:root[data-accent="jade"] { --chosen-accent: #23664f; --chosen-accent-light: #9bdab8; }
+:root[data-accent="blue"] { --chosen-accent: #3f55ae; --chosen-accent-light: #b6c4fc; }
+:root[data-accent="rose"] { --chosen-accent: #a83b64; --chosen-accent-light: #f0a7c2; }
+:root[data-accent="amber"] { --chosen-accent: #875514; --chosen-accent-light: #eac18a; }
+:root:is([data-skin], [data-accent]) button.primary { color: var(--skin-primary-ink, #fff); }
+
+.theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.theme-options button {
+  display: grid; grid-template-rows: auto auto 1fr; gap: 4px; min-width: 0;
+  padding: 8px; text-align: start;
+}
+.theme-options button[aria-pressed="true"] {
+  border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--text); background: var(--accent-soft);
+}
+.theme-options small { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.theme-swatch {
+  display: block; height: 35px; border: 1px solid var(--line); border-radius: 4px;
+  background: linear-gradient(var(--swatch-mark, #b4532a), var(--swatch-mark, #b4532a)) 37% 30% / 47% 3px no-repeat,
+    linear-gradient(var(--swatch-ink, #c4b8aa), var(--swatch-ink, #c4b8aa)) 37% 58% / 56% 3px no-repeat,
+    linear-gradient(90deg, var(--swatch-side, #ece9e2) 23%, var(--swatch-paper, #fbfaf7) 23%);
+}
+.theme-options button[data-skin="desk"] .theme-swatch {
+  --swatch-side: #183d3a; --swatch-paper: #edf1ed; --swatch-mark: #236c61; --swatch-ink: #91aaa4;
+}
+.theme-options button[data-skin="stardust"] .theme-swatch {
+  --swatch-side: #edd5f3; --swatch-paper: #fbf4fc; --swatch-mark: #c0398f; --swatch-ink: #aa82b5;
+}
+.theme-custom { margin: 4px 0 8px; padding: 7px 0; border-block: 1px solid var(--line); font-size: 13px; }
+.theme-custom summary { cursor: pointer; }
+.theme-custom select {
+  font: inherit; padding: 4px 6px; border: 1px solid var(--line-2); border-radius: 6px;
+  background: var(--card); color: var(--text);
+}

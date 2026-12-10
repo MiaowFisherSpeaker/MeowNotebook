@@ -1363,7 +1363,6 @@ const dshImages = new Map();
 const dshImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 // cc 提问(AskUserQuestion)时的特殊项:"Type something" = 自己填答案(用下面的输入框);[ ] / [✔] = 多选题
 const FREE_RE = /^(\d+\.\s+)?(\[.\]\s+)?Type something/i, MULTI_RE = /^(\d+\.\s+)?\[.\]/;
-const CM_PH = '给 cc 发消息…(Enter 发送,Shift+Enter 换行)';
 const cmText = $('#cm-text');
 const draftKey = sid => 'draft.' + sid;
 // 输入框跟着内容长高。不能直接在输入框上 height=auto 再读 scrollHeight:那会让浏览器当场重排整页,
@@ -1428,9 +1427,10 @@ function renderComposer() {
   setHTML(images, selected.map((file, i) => `<button type="button" data-remove-image="${i}" title="移除 ${esc(file.name)}"${cm.sending ? ' disabled' : ''}>${esc(file.name)} ×</button>`).join(''));
   $('#cm-stop').hidden = !scr?.busy;
   const busy = !!scr?.busy && !scr?.menu;  // 回答中:发出去的消息先排队,要插进当前回答就点排队那条的"引导"
+  const shortcut = appearance.sendKey();
   cm.canSteer = busy && canSteer && !blocked; cm.who = who;
   $('#cm-send').textContent = busy || cm.queue.length ? '排队' : '发送';
-  $('#cm-send').title = busy || cm.queue.length ? `等 ${who} 答完再发(Enter)` : '发送(Enter)';
+  $('#cm-send').title = busy || cm.queue.length ? `等 ${who} 答完再发（${shortcut}）` : `发送（${shortcut}）`;
   $('#cm-drafts').textContent = cm.drafts.length ? `草稿箱 ${cm.drafts.length}` : '草稿箱';
   renderQueue();
   renderModelChip();
@@ -1453,7 +1453,8 @@ function renderComposer() {
   const free = menu ? menu.options.findIndex(o => FREE_RE.test(o.text)) : -1;
   const multi = !!menu?.options.some(o => MULTI_RE.test(o.text));
   cmText.placeholder = free >= 0 ? (multi ? '自己填一项:输入后 Enter,会勾上这一项(再点 Next / Submit)' : '或者输入自己的答案,Enter 发送')
-    : CM_PH.replace('cc', who);
+    : `给 ${who} 发消息…（${shortcut} 发送，${shortcut === 'Enter' ? 'Shift+Enter' : 'Enter'} 换行）`;
+  cmText.enterKeyHint = shortcut === 'Enter' ? 'send' : 'enter';
   if (menu && free >= 0 && !blocked && !cm.sending && !cm.err) st.textContent = 'cc 在问你 ↑ 点一个选项,或在下面输入自己的答案';
   mel.hidden = !menu;
   if (menu) setHTML(mel, menuHTML(menu, { free, multi, who }));
@@ -1889,7 +1890,7 @@ cmText.addEventListener('input', () => { cmAutosize(); cmSaveDraft(); sgUpdate()
 cmText.addEventListener('keydown', e => {
   if (sgKey(e)) return;  // 斜杠命令候选开着:↑↓ / Tab / Enter / Esc 给候选列表
   // 输入法组字时的回车是确认候选词,不是发送
-  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey) return;
+  if (!appearance.shouldSend(e)) return;
   e.preventDefault(); sendMsg('queue');
 });
 $('#cm-send').addEventListener('click', () => sendMsg('queue'));
@@ -3220,16 +3221,12 @@ function setBall(on) {
 $('#set-ball').addEventListener('change', e => setBall(e.target.checked));
 setBall(ballOn());
 
-function setTheme(t) {
-  localSet('theme', t);
-  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
-  // 代码高亮的两套配色跟着切换
-  $('#hl-light').media = t === 'light' ? 'all' : t === 'dark' ? 'not all' : '(prefers-color-scheme: light)';
-  $('#hl-dark').media = t === 'dark' ? 'all' : t === 'light' ? 'not all' : '(prefers-color-scheme: dark)';
-  $('#set-theme').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === t));
-}
-setTheme(localGet('theme', 'auto'));
-$('#set-theme').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTheme(b.dataset.v); });
+appearance.connect(() => {
+  cmMirrorFor = '';
+  renderComposer();
+  cmAutosize();
+  requestAnimationFrame(() => { layoutMap(); spy(); fitTerm(); });
+});
 $('#set-eco').addEventListener('change', e => setEco(e.target.checked));
 $('#set-reset').addEventListener('click', () => { resetLayout(); closeSettings(); });
 function openSettings() {

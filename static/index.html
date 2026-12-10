@@ -10,7 +10,10 @@
 <link rel="stylesheet" href="vendor/hljs/github-dark.min.css" id="hl-dark" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="groups.css">
-<script>try { const t = localStorage.getItem('ccnb.theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch {}</script>
+<link rel="stylesheet" href="themes/desk.css">
+<link rel="stylesheet" href="themes/stardust.css">
+<link rel="stylesheet" href="themes/appearance.css">
+<script src="themes/appearance.js"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -183,7 +186,16 @@
     <header><h2 id="set-title">设置</h2><button id="set-close" class="x" title="关闭">✕</button></header>
     <section>
       <h3>外观</h3>
-      <div class="row"><span>主题</span><div class="seg" id="set-theme"><button data-v="auto">跟随系统</button><button data-v="light">浅色</button><button data-v="dark">深色</button></div></div>
+      <div id="set-skin" class="theme-options" role="group" aria-label="主题"></div>
+      <div class="row"><span>明暗</span><div class="seg" id="set-theme" role="group" aria-label="明暗"><button data-v="auto">跟随系统</button><button data-v="light">浅色</button><button data-v="dark">深色</button></div></div>
+      <details class="theme-custom">
+        <summary>客制化</summary>
+        <label class="row"><span>强调色</span><select data-look="accent"><option value="">主题默认</option><option value="jade">松绿</option><option value="blue">靛蓝</option><option value="rose">莓红</option><option value="amber">茶棕</option></select></label>
+        <label class="row"><span>阅读宽度</span><select data-look="width"><option value="">主题默认</option><option value="narrow">窄栏</option><option value="wide">宽栏</option></select></label>
+        <label class="row"><span>阅读密度</span><select data-look="density"><option value="">主题默认</option><option value="compact">紧凑</option><option value="relaxed">宽松</option></select></label>
+        <label class="row"><span>发送快捷键</span><select data-look="send"><option value="">Enter</option><option value="modifier">Ctrl/⌘ + Enter</option></select></label>
+        <button type="button" id="set-look-reset">恢复主题设定</button>
+      </details>
       <div class="row"><span>节能模式<small>光标不闪、后台断开终端数据流、降低刷新频率</small></span><label class="sw"><input type="checkbox" id="set-eco"><i></i></label></div>
       <div class="row"><span>悬浮球<small>显示到服务器的延迟和三个 agent 的额度,可以拖到任意位置</small></span><label class="sw"><input type="checkbox" id="set-ball"><i></i></label></div>
     </section>
