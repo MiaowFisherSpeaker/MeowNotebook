@@ -662,6 +662,7 @@ function closeTab(id) {
 // 同一个标签换了会话(cc 换了新 id / 底部终端里 /clear)
 function renameTab(from, to) {
   if (isAgyPending(from) && from !== to) {
+    fileTransfers.rename(from, to);
     if (cm.sid === from && cmSaveT) cmSaveDraft(true);
     const draft = localGet(draftKey(from), '');
     if (draft && !localGet(draftKey(to), '')) {
@@ -878,6 +879,8 @@ function renderHead() {
   fs.lastCwd = meta.cwd;
   $('#title').textContent = meta.title;
   document.title = meta.title + ' · MeowNotebook';
+  fs.uploadContext = !meta.fork && meta.cwd ? { sid: meta.id, cwd: meta.cwd } : null;
+  renderProjectTransfers();
   const tab = tabset.list[tabIdx(meta.id)];
   if (tab && meta.title && tab.title !== meta.title) { tab.title = meta.title; saveTabs(); renderTabbar(); }
   const fk = meta.fork, forks = state.data.forks || [];
@@ -1359,8 +1362,6 @@ function syncDock() {
 // cc 正在回答时:发出的消息先排队(等它答完依次发,列在输入框上方);排队的每条可以"引导"(马上插进当前回答)、编辑、删掉。
 // 撤回 / 编辑的消息回到输入框;输入框里已经有字时放进草稿箱,不覆盖正在写的东西。
 const cm = { sid: null, sending: false, err: '', sentAt: 0, note: '', queue: [], drafts: [] };
-const dshImages = new Map();
-const dshImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 // cc 提问(AskUserQuestion)时的特殊项:"Type something" = 自己填答案(用下面的输入框);[ ] / [✔] = 多选题
 const FREE_RE = /^(\d+\.\s+)?(\[.\]\s+)?Type something/i, MULTI_RE = /^(\d+\.\s+)?\[.\]/;
 const cmText = $('#cm-text');
@@ -1419,12 +1420,8 @@ function renderComposer() {
   const blocked = (!!owner && !owner.job) || (ds && (!ds.online || ds.pending?.length));
   if (ds?.queue) cm.queue = ds.queue;
   cmText.disabled = blocked;
-  $('#cm-send').disabled = blocked || cm.sending;
-  $('#cm-add-image').hidden = !ds;
-  $('#cm-add-image').disabled = blocked || cm.sending;
-  const images = $('#cm-images'), selected = ds ? (dshImages.get(sid) || []) : [];
-  images.hidden = !selected.length;
-  setHTML(images, selected.map((file, i) => `<button type="button" data-remove-image="${i}" title="移除 ${esc(file.name)}"${cm.sending ? ' disabled' : ''}>${esc(file.name)} ×</button>`).join(''));
+  $('#cm-add-file').disabled = blocked || cm.sending || !state.data.meta.cwd;
+  renderChatTransfers();
   $('#cm-stop').hidden = !scr?.busy;
   const busy = !!scr?.busy && !scr?.menu;  // 回答中:发出去的消息先排队,要插进当前回答就点排队那条的"引导"
   const shortcut = appearance.sendKey();
@@ -1848,28 +1845,23 @@ async function sendMsg(mode = 'queue') {
   const text = cmText.value;
   if (cm.sending || !state.data || cmText.disabled) return;
   const sid = state.data.meta.id, id = crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now();
-  const files = state.data.dsh ? (dshImages.get(sid) || []) : [];
-  if (!text.trim() && !files.length) return;
-  if (!files.length && await slashIntercept(text)) return;
+  if (fileTransfers.pending(sid)) return toast('请等文件就绪，或移除未传完的文件');
+  const entries = fileTransfers.ready(sid);
+  if (!text.trim() && !entries.length) return;
+  if (entries.length && tv.bySid.get(sid)?.screen?.menu) return toast('请先完成终端里的选择，再发附件');
+  if (!entries.length && await slashIntercept(text)) return;
+  const uploads = entries.filter(row => row.token).map(row => row.token);
+  const files = entries.filter(row => row.path).map(row => row.path);
   cm.sending = true; cm.err = ''; renderComposer();
   let r = null;
-  let images;
-  try {
-    images = await Promise.all(files.map(file => new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve({ mediaType: file.type, name: file.name, data: reader.result.split(',', 2)[1] });
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    })));
-  } catch { cm.sending = false; renderComposer(); return toast('无法读取图片', 3000); }
   for (let i = 0; i < 3 && !r; i++) {  // 网络断了就用同一个 id 重发:服务器认得,不会输入两遍
     r = await api(`/api/sessions/${sid}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, id, mode, images }) }, 45000).catch(() => null);
+      body: JSON.stringify({ text, id, mode, uploads, files }) }, 45000).catch(() => null);
     if (!r) await new Promise(ok => setTimeout(ok, 1000 * (i + 1)));
   }
   cm.sending = false;
   if (r && !r.error) {
-    dshImages.delete(sid);
+    fileTransfers.sent(sid);
     if (cmText.value === text) { cmText.value = ''; cmAutosize(); }
     clearTimeout(cmSaveT); localSet(draftKey(sid), cmText.value);  // 先取消还没写的草稿,免得发完又把旧内容写回去
     cm.sentAt = Date.now(); cm.err = '';
@@ -1895,28 +1887,55 @@ cmText.addEventListener('keydown', e => {
 });
 $('#cm-send').addEventListener('click', () => sendMsg('queue'));
 $('#cm-stop').addEventListener('click', () => { cm.sentAt = 0; cmKeys({ keys: ['Escape'] }); });
-function addDshImages(files) {
-  if (state.data?.meta.cli !== 'dsh' || cm.sending || cmText.disabled || !files.length) return;
-  const selected = [...(dshImages.get(cm.sid) || []), ...files];
-  if (selected.some(file => !dshImageTypes.has(file.type))) return toast('图片支持 PNG、JPEG、WebP 和 GIF', 2500);
-  if (selected.length > 4 || selected.reduce((total, file) => total + file.size, 0) > 6 * 1024 * 1024)
-    return toast('最多 4 张图片，合计 6 MB', 2500);
-  dshImages.set(cm.sid, selected);
-  renderComposer();
+function renderChatTransfers() {
+  fileTransfers.render($('#cm-files'), fileTransfers.chat(cm.sid), cm.sending);
+  $('#cm-send').disabled = cmText.disabled || cm.sending || fileTransfers.pending(cm.sid);
 }
-$('#cm-add-image').addEventListener('click', () => $('#cm-image-input').click());
-$('#cm-image-input').addEventListener('change', e => { addDshImages([...e.target.files]); e.target.value = ''; });
-cmText.addEventListener('paste', e => {
-  const files = [...(e.clipboardData?.files || [])];
-  if (state.data?.meta.cli !== 'dsh' || !files.length || !files.every(file => dshImageTypes.has(file.type))) return;
-  e.preventDefault(); addDshImages(files);
+function addChatFiles(files) {
+  if (!$('#cm-add-file').disabled && state.data?.meta.id === cm.sid) {
+    fileTransfers.add(cm.sid, files, { dsh: state.data.meta.cli === 'dsh' });
+  }
+}
+let chatPick;
+$('#cm-add-file').addEventListener('click', () => {
+  chatPick = { sid: cm.sid, dsh: state.data.meta.cli === 'dsh' };
+  $('#cm-file-input').click();
 });
-$('#cm-images').addEventListener('click', e => {
-  const button = e.target.closest('[data-remove-image]');
-  if (!button) return;
-  const files = dshImages.get(cm.sid).filter((_, i) => i !== +button.dataset.removeImage);
-  if (files.length) dshImages.set(cm.sid, files); else dshImages.delete(cm.sid);
-  renderComposer();
+$('#cm-file-input').addEventListener('change', e => {
+  const files = [...e.target.files];
+  if (chatPick) fileTransfers.add(chatPick.sid, files, chatPick); else addChatFiles(files);
+  chatPick = null;
+  e.target.value = '';
+});
+cmText.addEventListener('paste', e => {
+  const clipboard = e.clipboardData;
+  const files = [...(clipboard?.files || [])];
+  if (!files.length) files.push(...[...(clipboard?.items || [])].filter(item => item.kind === 'file')
+    .map(item => item.getAsFile()).filter(Boolean));
+  if (!files.length || $('#cm-add-file').disabled) return;
+  e.preventDefault(); addChatFiles(files);
+});
+$('#cm-files').addEventListener('click', e => fileTransfers.act(e, fileTransfers.chat(cm.sid)));
+function dropFiles(target, enabled, add) {
+  target.addEventListener('dragover', e => {
+    if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = enabled() ? 'copy' : 'none';
+    target.classList.toggle('upload-over', enabled());
+  });
+  target.addEventListener('dragleave', e => {
+    if (!(e.relatedTarget instanceof Node) || !target.contains(e.relatedTarget)) target.classList.remove('upload-over');
+  });
+  target.addEventListener('drop', e => {
+    target.classList.remove('upload-over');
+    if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    if (enabled()) add([...e.dataTransfer.files]);
+  });
+}
+dropFiles($('#composer'), () => !$('#cm-add-file').disabled, addChatFiles);
+for (const type of ['dragover', 'drop']) document.addEventListener(type, e => {
+  if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault();
 });
 async function openDshWeb() {
   if (!shell) {
@@ -2206,12 +2225,15 @@ const fileIcon = (e) => e.dir ? '▸' : /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i.
 function onFilesShown() {
   const want = !$('#view').hidden && $('#view').classList.contains('file') && fs.file ? dirname(fs.file)
     : state.data?.meta.cwd || fs.dir || '~';
+  renderProjectTransfers();
   if (want !== fs.dir || !$('#fs-list').childElementCount) loadDir(want);
 }
 
 async function loadDir(path) {
+  const request = fs.listRequest = (fs.listRequest || 0) + 1;
   const r = await fetch(`/api/fs/list?path=${encodeURIComponent(path)}&hidden=${$('#fs-hidden').checked ? 1 : 0}`)
     .then(r => r.json()).catch(() => ({ error: '网络错误' }));
+  if (request !== fs.listRequest) return;
   if (r.error) { toast(r.error); return; }
   fs.dir = r.path; localSet('fsDir', r.path);
   const parts = r.path.split('/').filter(Boolean);
@@ -2222,15 +2244,56 @@ async function loadDir(path) {
     const full = r.path.replace(/\/$/, '') + '/' + e.name;
     return e.dir
       ? `<a class="fe" data-p="${esc(full)}"><span class="ic">${fileIcon(e)}</span><span class="nm">${esc(e.name)}</span></a>`
-      : `<a class="fe${full === fs.file ? ' on' : ''}" href="#/f/${encodeURIComponent(full)}"><span class="ic">${fileIcon(e)}</span><span class="nm">${esc(e.name)}</span><span class="sz">${fmtSize(e.size)}</span></a>`;
+      : `<div class="file-entry"><a class="fe${full === fs.file ? ' on' : ''}" href="#/f/${encodeURIComponent(full)}"><span class="ic">${fileIcon(e)}</span><span class="nm">${esc(e.name)}</span><span class="sz">${fmtSize(e.size)}</span></a><button type="button" class="file-reference" data-ref-file="${esc(full)}" aria-label="添加 ${esc(e.name)} 到当前会话" title="添加到当前会话">＋</button></div>`;
   }).join('') + (r.truncated ? '<div class="hint">(只显示前 3000 项)</div>' : '') || '<div class="hint">空目录</div>';
+  renderProjectTransfers();
 }
 $('#side-files').addEventListener('click', e => {
   const a = e.target.closest('[data-p]');
   if (a && a.dataset.p) { e.preventDefault(); loadDir(a.dataset.p); }
+  const ref = e.target.closest('[data-ref-file]');
+  const context = projectUploadContext();
+  if (ref && context && !cm.sending && fileTransfers.reference(context.sid, ref.dataset.refFile)) {
+    toast('已添加到会话输入框');
+  }
 });
 $('#fs-home').addEventListener('click', () => loadDir(state.data?.meta.cwd || fs.lastCwd || '~'));
 $('#fs-hidden').addEventListener('change', () => loadDir(fs.dir || '~'));
+function projectUploadContext() {
+  const context = fs.uploadContext;
+  if (!context || (!$('#view').matches('.file') && state.sid !== context.sid)) return null;
+  return context;
+}
+function renderProjectTransfers() {
+  const context = projectUploadContext();
+  const cwd = context?.cwd.replace(/\/$/, '');
+  const inside = !!context && !!fs.dir && (fs.dir === context.cwd || fs.dir.startsWith(cwd + '/'));
+  const button = $('#fs-upload');
+  button.disabled = !inside;
+  button.title = inside ? `上传到 ${fs.dir}` : '请打开会话工作目录中的文件夹';
+  $('#p-files').classList.toggle('workspace-files', inside);
+  fileTransfers.render($('#fs-transfers'), fileTransfers.project(context?.sid));
+}
+let projectPick;
+$('#fs-upload').addEventListener('click', () => {
+  projectPick = { sid: projectUploadContext().sid, directory: fs.dir };
+  $('#fs-file-input').click();
+});
+$('#fs-file-input').addEventListener('change', e => {
+  if (projectPick) fileTransfers.add(projectPick.sid, [...e.target.files], projectPick);
+  projectPick = null;
+  e.target.value = '';
+});
+$('#fs-transfers').addEventListener('click', e => fileTransfers.act(e, fileTransfers.project(projectUploadContext()?.sid)));
+dropFiles($('#p-files'), () => !$('#fs-upload').disabled, files => {
+  fileTransfers.add(projectUploadContext().sid, files, { directory: fs.dir });
+});
+fileTransfers.connect(() => {
+  if (!$('#composer').hidden) renderChatTransfers();
+  renderProjectTransfers();
+}, row => {
+  if (row.directory === fs.dir) loadDir(fs.dir);
+});
 
 // SVG:左边代码、右边图,中间的分隔条可以拖(双击恢复各一半,拖到头只看一边)。
 // 图放在 <img> 里:浏览器不会执行里面的脚本、也不加载外部资源,不可信的 SVG 也碰不到本站

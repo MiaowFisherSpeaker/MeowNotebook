@@ -50,6 +50,7 @@ import groups
 import qqbot
 import quota
 import term
+import uploads
 import updater
 
 ROOT = Path(__file__).resolve().parent
@@ -1922,6 +1923,20 @@ QUEUE = ROOT / "data" / "queue.json"
 DRAFTS = ROOT / "data" / "drafts.json"
 _qlock = threading.Lock()
 _agy_aliases = {}  # 临时标签 ID → 第一次保存时的会话 ID
+UPLOADS = uploads.Uploads(ROOT / "data" / "staged-uploads", lambda sid: _agy_aliases.get(sid, sid))
+
+
+def upload_root(sid):
+    sid = _agy_aliases.get(sid, sid)
+    row = dsh_row(sid)
+    if not row:
+        path = find_session(sid)
+        row = cached_meta(path) if path else next(
+            (t for t in link_terms(term.list_sessions()) if sid in (t["sid"], t["launch_sid"])), {})
+    cwd = row.get("cwd")
+    if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd) or excluded_workspace(cwd):
+        raise ValueError("会话的工作目录不可用")
+    return Path(cwd).resolve()
 
 
 def _bind_agy_alias(temp, sid):
@@ -2802,6 +2817,23 @@ class Handler(SimpleHTTPRequestHandler):
             return
         u = urlparse(self.path)
         try:
+            m = re.fullmatch(r"/api/sessions/([\w-]+)/uploads/([a-f0-9]{32})(?:/(cancel|save))?", u.path)
+            if m:
+                sid, token, action = m.groups()
+                if action:
+                    self._body()
+                    operation = UPLOADS.cancel if action == "cancel" else UPLOADS.save_file
+                    return self._json(operation(sid, upload_root(sid), token))
+                self.close_connection = True  # A canceled or rejected request may have unread bytes.
+                size = self.headers.get("Content-Length", "")
+                if not re.fullmatch(r"[0-9]{1,9}", size) or self.headers.get("Transfer-Encoding"):
+                    return self._json({"error": "需要指定文件大小"}, 411)
+                if int(size) > uploads.MAX_BYTES:
+                    return self._json({"error": "单个文件大小上限为 20 MiB"}, 413)
+                q = parse_qs(u.query, keep_blank_values=True)
+                return self._json(UPLOADS.receive(sid, upload_root(sid), token, q.get("name", [""])[0],
+                                                  int(size), self.rfile.read1, q.get("directory", [None])[0],
+                                                  q.get("image", [""])[0]))
             m = re.fullmatch(r"/api/sessions/([\w-]+)/continue", u.path)
             if m:
                 if dsh_row(m.group(1)):
@@ -2818,10 +2850,15 @@ class Handler(SimpleHTTPRequestHandler):
             m = re.fullmatch(r"/api/sessions/([\w-]+)/send", u.path)
             if m:
                 b = self._body()
+                sid, text, images = m.group(1), str(b.get("text") or ""), b.get("images") or ()
+                if b.get("uploads") or b.get("files"):
+                    text, native = UPLOADS.message(sid, upload_root(sid), text, b.get("uploads", []),
+                                                   b.get("files", []), bool(dsh_row(sid)))
+                    if native:
+                        images = [*images, *native]
                 mid = str(b.get("id") or "")
                 mode = b.get("mode") if b.get("mode") in ("send", "queue", "steer") else "send"
-                return self._json(send_message(m.group(1), str(b.get("text") or ""),
-                                               mid if re.fullmatch(r"[\w-]{8,64}", mid) else None, mode, b.get("images") or ()))
+                return self._json(send_message(sid, text, mid if re.fullmatch(r"[\w-]{8,64}", mid) else None, mode, images))
             m = re.fullmatch(r"/api/queue/([\w-]+)/(remove|steer)", u.path)
             if m:
                 fn = queue_remove if m.group(2) == "remove" else queue_steer
@@ -3318,6 +3355,7 @@ def cmd_serve(_):
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=prewarm, daemon=True).start()
     threading.Thread(target=queue_worker, daemon=True).start()
+    threading.Thread(target=UPLOADS.cleanup_loop, daemon=True).start()
     VERSION_INFO.update(updater.current())
     updater.on_change(lambda st: _publish({"update": st}))
     threading.Thread(target=updater.loop, daemon=True).start()

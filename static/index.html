@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="themes/desk.css">
 <link rel="stylesheet" href="themes/stardust.css">
 <link rel="stylesheet" href="themes/appearance.css">
+<link rel="stylesheet" href="uploads.css">
 <script src="themes/appearance.js"></script>
 </head>
 <body>
@@ -97,7 +98,7 @@
       <div id="cm-menu" hidden></div>
       <div id="cm-sg" hidden role="listbox"></div>
       <div id="cm-info" hidden></div>
-      <div id="cm-images" hidden></div>
+      <div id="cm-files" class="upload-list" hidden></div>
       <div class="cm-box">
         <textarea id="cm-text" rows="1" placeholder="给 cc 发消息…(Enter 发送,Shift+Enter 换行)" enterkeyhint="send"></textarea>
         <div class="cm-btns">
@@ -106,8 +107,8 @@
         </div>
       </div>
       <div class="cm-foot"><button id="cm-model" class="chip" hidden title="模型和思考强度(只对这个会话;也可以输入 /model、/effort)"></button><span id="cm-status"></span><span class="sp"></span>
-        <input id="cm-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <button id="cm-add-image" class="link" hidden>加图片</button>
+        <input id="cm-file-input" type="file" multiple hidden>
+        <button id="cm-add-file" type="button" class="link" title="选择本机文件，也可拖放或粘贴到输入框">添加文件</button>
         <button id="cm-save" class="link" title="把输入框里的内容存进草稿箱,清空输入框">存草稿</button>
         <button id="cm-drafts" class="link" title="草稿箱">草稿箱</button>
         <button id="cm-term" class="link" title="打开 / 收起终端(Ctrl/⌘+J)">终端</button></div>
@@ -156,8 +157,11 @@
       <button id="fs-up" title="上一级">↑</button>
       <button id="fs-home" title="回到当前会话目录">⌂</button>
       <label class="opt"><input type="checkbox" id="fs-hidden"> 隐藏文件</label>
+      <input id="fs-file-input" type="file" multiple hidden>
+      <button type="button" id="fs-upload" disabled title="先打开会话，再选择工作目录内的上传位置">上传</button>
     </div>
     <div id="fs-path"></div>
+    <div id="fs-transfers" class="upload-list" hidden></div>
     <div id="side-files" class="side-pane"><div id="fs-list"></div></div>
   </section>
   <section class="panel" id="p-terminal" data-panel="terminal">
@@ -238,6 +242,7 @@
 <!-- 终端库(290 KB)等打开终端时再加载 -->
 <template id="lazy-xterm"><script src="vendor/xterm/xterm.js"></script><script src="vendor/xterm/addon-fit.js"></script></template>
 <script src="vendor/hljs/highlight.min.js"></script>
+<script src="uploads.js"></script>
 <script src="app.js"></script>
 <script src="groups.js"></script>
 </body>

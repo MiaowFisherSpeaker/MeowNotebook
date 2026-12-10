@@ -1,0 +1,19 @@
+.upload-list { display: grid; gap: 4px; margin-block: 4px; }
+.upload-list[hidden] { display: none; }
+.upload-row {
+  min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--card);
+}
+.upload-row button { flex: none; font-size: 11px; }
+.upload-info { min-width: 0; flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.upload-name { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.upload-info small, .upload-bytes { color: var(--muted); font-size: 11px; }
+.upload-info progress { flex: 1 1 80px; min-width: 50px; max-width: 180px; height: 7px; accent-color: var(--accent); }
+#fs-transfers { margin-inline: 8px; }
+.upload-over { outline: 2px dashed var(--accent); outline-offset: -3px; }
+.file-entry { display: flex; align-items: center; gap: 4px; padding-right: 5px; }
+.file-entry .fe { flex: 1; min-width: 0; }
+.file-reference { flex: none; padding: 0 5px; color: var(--muted); }
+#p-files:not(.workspace-files) .file-reference { display: none; }
+#cm-add-file { white-space: nowrap; }
+.cm-foot { flex-wrap: wrap; }
