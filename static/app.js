@@ -2670,6 +2670,7 @@ function renderZones() {
     const tabs = z.panels.map(p => `<button class="ztab${p === z.active ? ' on' : ''}" data-p="${p}" title="点击切换;拖动可移到别处">` +
       `<svg class="i"><use href="#i-${PANELS[p].icon}"/></svg>${PANELS[p].title}</button>`).join('');
     el.querySelector('.zhead').innerHTML = tabs + `<span class="zinfo"></span><span class="sp"></span>` +
+      (narrow.matches && zn === 'left' ? '<button class="zbtn" type="button" data-act="settings" title="设置" aria-label="设置"><svg class="i"><use href="#i-gear"/></svg></button>' : '') +
       (narrow.matches ? '' : `<button class="zbtn" data-act="menu" title="移动面板 / 布局"><svg class="i"><use href="#i-more"/></svg></button>`) +
       `<button class="zbtn" data-act="close" title="收起${zn === 'bottom' ? '(Ctrl/⌘+J)' : zn === 'left' ? '(Ctrl/⌘+B)' : ''}"><svg class="i"><use href="#i-min"/></svg></button>`;
   }
@@ -2851,6 +2852,7 @@ function showSide(on) {
 document.querySelectorAll('.show-side').forEach(b => b.addEventListener('click', () => showSide(true)));
 $('#side-mask').addEventListener('click', () => showSide(false));
 $('#z-left').addEventListener('click', e => {
+  if (e.target.closest('[data-act="settings"]')) openSettings();
   if (narrow.matches && e.target.closest('a[href^="#/"]')) showSide(false);
 });
 // 指向别的网站的链接一律新标签页打开,不把本页跳走(桌面客户端里新标签页 = 系统默认浏览器)
