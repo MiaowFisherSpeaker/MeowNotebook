@@ -663,6 +663,7 @@ function closeTab(id) {
 function renameTab(from, to) {
   if (isAgyPending(from) && from !== to) {
     fileTransfers.rename(from, to);
+    if (cm.sending === from) cm.sending = to;
     if (cm.sid === from && cmSaveT) cmSaveDraft(true);
     const draft = localGet(draftKey(from), '');
     if (draft && !localGet(draftKey(to), '')) {
@@ -1852,31 +1853,40 @@ async function sendMsg(mode = 'queue') {
   if (!entries.length && await slashIntercept(text)) return;
   const uploads = entries.filter(row => row.token).map(row => row.token);
   const files = entries.filter(row => row.path).map(row => row.path);
-  cm.sending = true; cm.err = ''; renderComposer();
+  cm.sending = sid; cm.err = ''; renderComposer();
   let r = null;
   for (let i = 0; i < 3 && !r; i++) {  // 网络断了就用同一个 id 重发:服务器认得,不会输入两遍
     r = await api(`/api/sessions/${sid}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, id, mode, uploads, files }) }, 45000).catch(() => null);
     if (!r) await new Promise(ok => setTimeout(ok, 1000 * (i + 1)));
   }
+  const sentSid = cm.sending;
+  const active = state.data?.meta.id === sentSid;
   cm.sending = false;
   if (r && !r.error) {
-    fileTransfers.sent(sid);
-    if (cmText.value === text) { cmText.value = ''; cmAutosize(); }
-    clearTimeout(cmSaveT); localSet(draftKey(sid), cmText.value);  // 先取消还没写的草稿,免得发完又把旧内容写回去
-    cm.sentAt = Date.now(); cm.err = '';
-    cm.note = r.queued ? '已排队,答完后发送' : r.steered ? '已插进当前回答(引导)' : '已发送';
-    if (r.queued) { cm.queue = [...cm.queue.filter(x => x.id !== r.item.id), r.item]; }
+    fileTransfers.sent(sentSid);
+    if (cm.sid === sentSid) {
+      if (cmText.value === text) { cmText.value = ''; cmAutosize(); }
+      cmSaveDraft(true);
+    } else if (localGet(draftKey(sentSid), '') === text) {
+      localSet(draftKey(sentSid), '');
+    }
     if (r.answered && r.multi) toast('已填入并勾选,选好后点 Next / Submit', 2500);
-    if (state.data?.meta.id === sid) {
+    if (active) {
+      cm.sentAt = Date.now(); cm.err = '';
+      cm.note = r.queued ? '已排队,答完后发送' : r.steered ? '已插进当前回答(引导)' : '已发送';
+      if (r.queued) cm.queue = [...cm.queue.filter(x => x.id !== r.item.id), r.item];
       if (shownTab() !== 'raw') { state.tab = 'raw'; renderSession(); }  // 去看原始问答,新的一问会出现在最后
       $('#main').scrollTop = $('#main').scrollHeight;
     }
-    if (state.data?.meta.id === sid && state.data.dsh) loadSession(false, true);
+    if (active && state.data.dsh) loadSession(false, true);
     else { loadTerms(); setTimeout(loadTerms, 1500); }
     setTimeout(renderComposer, 6500);
-  } else cm.err = r?.error || '网络不通,消息没有送出(草稿还在,稍后再发)';
-  if (state.data?.meta.id === sid) renderComposer();
+  } else {
+    const error = r?.error || '网络不通,消息没有送出(草稿还在,稍后再发)';
+    if (active) cm.err = error; else toast(error, 3500);
+  }
+  renderComposer();
 }
 cmText.addEventListener('input', () => { cmAutosize(); cmSaveDraft(); sgUpdate(); });
 cmText.addEventListener('keydown', e => {
