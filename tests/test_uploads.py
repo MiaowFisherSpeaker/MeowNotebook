@@ -32,11 +32,12 @@ class UploadTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def request(self, path, content=b""):
+    def request(self, path, content=b"", method="POST"):
         port = self.server.server_port
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            conn.request("POST", "/api/sessions/" + path, content, {"Origin": f"http://127.0.0.1:{port}"})
+            target = path if path.startswith("/") else "/api/sessions/" + path
+            conn.request(method, target, content, {"Origin": f"http://127.0.0.1:{port}"})
             response = conn.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -46,13 +47,17 @@ class UploadTest(unittest.TestCase):
         return self.request(f"{session}/uploads/{token}?" + urlencode({"name": name, **params}), content)
 
     def test_chat_attaches_in_actual_worktree_and_queue_gets_a_durable_path(self):
+        self.assertEqual(self.request("/api/uploads", method="GET"), (200, {"supported": True}))
         token = "1" * 32
         status, _ = self.stage("worktree", token, "数据.csv", b"test,1\n")
         self.assertEqual(status, 200)
         self.assertFalse((self.worktree / ".meownotebook").exists())
         with patch.object(ccnb, "send_message", return_value={"ok": True, "queued": True}) as send:
-            status, result = self.request("worktree/send", json.dumps({"id": "attempt123", "text": "读取",
-                                         "mode": "queue", "uploads": [token]}))
+            self.assertEqual(self.request("worktree/send-with-files", "{}")[0], 400)
+            send.assert_not_called()
+            status, result = self.request("worktree/send-with-files", json.dumps({
+                "id": "attempt123", "text": "读取", "mode": "queue", "uploads": [token],
+            }))
         self.assertEqual(status, 200)
         self.assertTrue(result["queued"])
         durable = self.worktree / ".meownotebook" / "uploads" / token / "数据.csv"

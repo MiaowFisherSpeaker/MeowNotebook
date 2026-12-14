@@ -2847,11 +2847,14 @@ class Handler(SimpleHTTPRequestHandler):
             if m:
                 self._body()
                 return self._json(start_dsh_note(m.group(1)))
-            m = re.fullmatch(r"/api/sessions/([\w-]+)/send", u.path)
+            m = re.fullmatch(r"/api/sessions/([\w-]+)/(send|send-with-files)", u.path)
             if m:
                 b = self._body()
                 sid, text, images = m.group(1), str(b.get("text") or ""), b.get("images") or ()
-                if b.get("uploads") or b.get("files"):
+                has_files = b.get("uploads") or b.get("files")
+                if m.group(2) == "send-with-files" and not has_files:
+                    raise ValueError("这条消息没有可发送的文件")
+                if has_files:
                     text, native = UPLOADS.message(sid, upload_root(sid), text, b.get("uploads", []),
                                                    b.get("files", []), bool(dsh_row(sid)))
                     if native:
@@ -2992,6 +2995,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"stars": migrate_stars()})
             if u.path == "/api/version":
                 return self._json(VERSION_INFO)
+            if u.path == "/api/uploads":
+                return self._json({"supported": True})
             if u.path == "/api/update":
                 return self._json(updater.status() or updater.check(fetch=False))
             m = re.fullmatch(r"/api/image/([\w-]+)/(\d+)", u.path)

@@ -1853,10 +1853,11 @@ async function sendMsg(mode = 'queue') {
   if (!entries.length && await slashIntercept(text)) return;
   const uploads = entries.filter(row => row.token).map(row => row.token);
   const files = entries.filter(row => row.path).map(row => row.path);
+  const action = entries.length ? 'send-with-files' : 'send';
   cm.sending = sid; cm.err = ''; renderComposer();
   let r = null;
   for (let i = 0; i < 3 && !r; i++) {  // 网络断了就用同一个 id 重发:服务器认得,不会输入两遍
-    r = await api(`/api/sessions/${sid}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    r = await api(`/api/sessions/${sid}/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, id, mode, uploads, files }) }, 45000).catch(() => null);
     if (!r) await new Promise(ok => setTimeout(ok, 1000 * (i + 1)));
   }
@@ -1883,7 +1884,8 @@ async function sendMsg(mode = 'queue') {
     else { loadTerms(); setTimeout(loadTerms, 1500); }
     setTimeout(renderComposer, 6500);
   } else {
-    const error = r?.error || '网络不通,消息没有送出(草稿还在,稍后再发)';
+    const error = entries.length && r?.error === 'not found' ? fileTransfers.unsupported
+      : r?.error || '网络不通,消息没有送出(草稿还在,稍后再发)';
     if (active) cm.err = error; else toast(error, 3500);
   }
   renderComposer();
