@@ -154,10 +154,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
       - name: 安装 Android SDK 和 NDK
         run: |
-          sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;27.3.13750724"
+          # GitHub Ubuntu 镜像已提供命令行工具，直接安装指定版本，避免请求已下架的 tools 包。
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;27.3.13750724"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -179,6 +179,9 @@ jobs:
           echo "APK_VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: 构建 ARM64 APK
         working-directory: app
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
         run: |
           npm ci
           npm run android:init
