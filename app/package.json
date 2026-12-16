@@ -6,7 +6,9 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
-    "build:dev": "tauri build --config src-tauri/tauri.dev.conf.json"
+    "build:dev": "tauri build --config src-tauri/tauri.dev.conf.json",
+    "android:init": "npm run tauri -- android init --ci --skip-targets-install && tauri icon icon-src/icon.png -o src-tauri/gen/mobile-icons && node android/prepare.mjs",
+    "android:apk": "tauri android build --ci --apk --target aarch64"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.0"

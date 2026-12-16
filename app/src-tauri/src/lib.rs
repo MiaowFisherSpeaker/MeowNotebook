@@ -1,6 +1,9 @@
-//! MeowNotebook 桌面客户端:一个很薄的壳。
+//! MeowNotebook 客户端:一个很薄的壳。
 //! 登录页(ui/index.html)填 SSH 信息和端口转发(相当于 ssh -L)→ 这里建隧道 → 窗口打开转发过来的网站。
 //! 网页由服务器提供,网页端更新不需要改应用;应用只负责连接、转发和自身更新。
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(desktop)]
 mod sshconfig;
 mod tunnel;
 
@@ -8,15 +11,21 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+#[cfg(desktop)]
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(desktop)]
 use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewWindowBuilder};
+#[cfg(desktop)]
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
+#[cfg(desktop)]
 use tauri_plugin_updater::UpdaterExt;
 use tunnel::Forward;
 
+#[cfg(desktop)]
 const KEYRING_SERVICE: &str = "MeowNotebook";
 const WEB_PORT: u16 = 8765;
 
@@ -91,11 +100,18 @@ struct AppState {
 }
 
 /// 菜单里"自动更新应用"那一项,登录页改了设置时同步勾选
+#[cfg(desktop)]
 struct AutoItem(CheckMenuItem<tauri::Wry>);
 
 /// 登录页的网址(应用自带的页面)
 fn login_url(query: &str) -> Url {
-    let base = if cfg!(windows) { "http://tauri.localhost/index.html" } else { "tauri://localhost/index.html" };
+    let base = if cfg!(target_os = "android") {
+        "https://tauri.localhost/index.html"
+    } else if cfg!(windows) {
+        "http://tauri.localhost/index.html"
+    } else {
+        "tauri://localhost/index.html"
+    };
     let mut u = Url::parse(base).unwrap();
     if !query.is_empty() {
         u.set_query(Some(query));
@@ -112,7 +128,15 @@ fn set_site(url: &str) {
 
 /// 应用自带的页面(登录页)
 fn is_app_page(u: &Url) -> bool {
-    matches!(u.scheme(), "tauri" | "about" | "data" | "blob") || u.host_str() == Some("tauri.localhost")
+    #[cfg(target_os = "android")]
+    {
+        u.as_str() == "about:blank"
+            || (u.scheme() == "https" && u.host_str() == Some("tauri.localhost") && u.port().is_none())
+    }
+    #[cfg(desktop)]
+    {
+        matches!(u.scheme(), "tauri" | "about" | "data" | "blob") || u.host_str() == Some("tauri.localhost")
+    }
 }
 
 fn config_path(app: &AppHandle) -> PathBuf {
@@ -136,12 +160,20 @@ fn save_config(app: &AppHandle, c: &Config) -> Result<(), String> {
     std::fs::write(&p, serde_json::to_string_pretty(c).unwrap()).map_err(|e| e.to_string())
 }
 
+#[cfg(desktop)]
 fn keyring_entry(id: &str) -> Option<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, id).ok()
 }
 
 fn channel(app: &AppHandle) -> &'static str {
-    if app.config().identifier.ends_with(".dev") { "dev" } else { "stable" }
+    let version = app.package_info().version.pre.as_str();
+    if version.starts_with("test.") {
+        "test"
+    } else if app.config().identifier.ends_with(".dev") || version.starts_with("dev.") {
+        "dev"
+    } else {
+        "stable"
+    }
 }
 
 #[derive(Serialize)]
@@ -154,6 +186,7 @@ struct ActiveView {
 
 #[derive(Serialize)]
 struct StateView {
+    android: bool,
     profiles: Vec<Profile>,
     last: Option<String>,
     auto_connect: bool,
@@ -168,6 +201,9 @@ struct StateView {
 #[tauri::command]
 async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Result<StateView, ()> {
     let c = st.config.lock().unwrap().clone();
+    #[cfg(target_os = "android")]
+    let has_secret = android::saved(&app);
+    #[cfg(desktop)]
     let has_secret = c
         .profiles
         .iter()
@@ -181,6 +217,7 @@ async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Result<StateView,
         forwards: a.tunnel.as_ref().map(|t| t.status()).unwrap_or_default(),
     });
     Ok(StateView {
+        android: cfg!(target_os = "android"),
         profiles: c.profiles,
         last: c.last,
         auto_connect: c.auto_connect,
@@ -194,8 +231,10 @@ async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Result<StateView,
 }
 
 #[tauri::command]
-fn save_profile(app: AppHandle, st: State<'_, AppState>, mut profile: Profile) -> Result<Profile, String> {
+async fn save_profile(app: AppHandle, st: State<'_, AppState>, mut profile: Profile) -> Result<Profile, String> {
     profile.normalize();
+    #[cfg(target_os = "android")]
+    profile.key_path.clear();
     let mut seen = std::collections::HashSet::new();
     for f in &profile.forwards {
         if f.local == 0 || f.remote == 0 {
@@ -209,14 +248,21 @@ fn save_profile(app: AppHandle, st: State<'_, AppState>, mut profile: Profile) -
     if profile.id.is_empty() {
         profile.id = format!("p{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
     }
-    if let Some(old) = c.profiles.iter().find(|p| p.id == profile.id) {
+    let old = c.profiles.iter().find(|p| p.id == profile.id);
+    #[cfg(target_os = "android")]
+    if old.is_some_and(|p| {
+        !profile.remember || p.host != profile.host || p.port != profile.port
+            || p.user != profile.user || p.kind != profile.kind || p.auth != profile.auth
+    }) {
+        android::write(&app, &profile.id, None)?;
+    }
+    if let Some(old) = old {
         // 主机变了,旧指纹不再适用
         if old.host != profile.host || old.port != profile.port {
             profile.fingerprint = None;
-        } else if profile.fingerprint.is_none() {
-            profile.fingerprint = old.fingerprint.clone();
         }
     }
+    #[cfg(desktop)]
     if !profile.remember {
         if let Some(e) = keyring_entry(&profile.id) {
             let _ = e.delete_credential();
@@ -231,12 +277,15 @@ fn save_profile(app: AppHandle, st: State<'_, AppState>, mut profile: Profile) -
 }
 
 #[tauri::command]
-fn delete_profile(app: AppHandle, st: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn delete_profile(app: AppHandle, st: State<'_, AppState>, id: String) -> Result<(), String> {
     let mut c = st.config.lock().unwrap();
+    #[cfg(target_os = "android")]
+    android::write(&app, &id, None)?;
     c.profiles.retain(|p| p.id != id);
     if c.last.as_deref() == Some(id.as_str()) {
         c.last = None;
     }
+    #[cfg(desktop)]
     if let Some(e) = keyring_entry(&id) {
         let _ = e.delete_credential();
     }
@@ -244,7 +293,7 @@ fn delete_profile(app: AppHandle, st: State<'_, AppState>, id: String) -> Result
 }
 
 #[tauri::command]
-fn set_options(
+async fn set_options(
     app: AppHandle,
     st: State<'_, AppState>,
     auto_connect: Option<bool>,
@@ -260,32 +309,41 @@ fn set_options(
     }
     if let Some(v) = auto_update {
         c.auto_update = v;
+        #[cfg(desktop)]
         let _ = app.state::<AutoItem>().0.set_checked(v);
     }
     save_config(&app, &c)
 }
 
 /// 读 VS Code(Remote - SSH)用的 SSH 配置:~/.ssh/config,以及 VS Code / Cursor 设置里 remote.SSH.configFile 指定的文件
+#[cfg(desktop)]
 #[tauri::command]
 fn import_ssh_hosts() -> Vec<sshconfig::Host> {
     sshconfig::discover()
 }
 
 #[tauri::command]
-async fn disconnect(st: State<'_, AppState>) -> Result<(), ()> {
+async fn disconnect(app: AppHandle, st: State<'_, AppState>) -> Result<(), ()> {
+    close_active(&app, &st).await;
+    Ok(())
+}
+
+async fn close_active(_app: &AppHandle, st: &AppState) {
+    *SITE_ORIGIN.lock().unwrap() = None;
     if let Some(a) = st.active.lock().await.take() {
         if let Some(t) = a.tunnel {
+            #[cfg(target_os = "android")]
+            let _ = android::foreground(_app, false);
             t.close().await;
         }
     }
-    Ok(())
 }
 
 fn web_query(app: &AppHandle, name: &str, forwards: &[Forward]) -> String {
     let fw: Vec<String> = forwards.iter().map(|f| format!("{}:{}:{}", f.local, f.remote_host, f.remote)).collect();
     let mut q = Url::parse("http://x/").unwrap();
     q.query_pairs_mut()
-        .append_pair("shell", "desktop")
+        .append_pair("shell", if cfg!(target_os = "android") { "android" } else { "desktop" })
         .append_pair("v", &app.package_info().version.to_string())
         .append_pair("ch", channel(app))
         .append_pair("srv", name)
@@ -302,7 +360,10 @@ async fn connect(
     id: String,
     secret: Option<String>,
     trust: Option<String>,
+    private_key: Option<String>,
 ) -> Result<String, serde_json::Value> {
+    #[cfg(desktop)]
+    let _ = private_key;
     let err = |code: &str, message: String| serde_json::json!({ "code": code, "message": message });
     let found = st.config.lock().unwrap().profiles.iter().find(|p| p.id == id).cloned();
     let mut p = found.ok_or_else(|| err("connect", "找不到这个连接".into()))?;
@@ -310,14 +371,21 @@ async fn connect(
     let name = if p.name.trim().is_empty() { p.host.clone() } else { p.name.clone() };
 
     // 先断开旧的:本地端口要让出来
-    if let Some(a) = st.active.lock().await.take() {
-        if let Some(t) = a.tunnel {
-            t.close().await;
-        }
-    }
+    close_active(&app, &st).await;
 
     if p.kind == "direct" {
         let mut u = Url::parse(p.url.trim()).map_err(|e| err("connect", format!("网址不对:{e}")))?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str() == Some("tauri.localhost") {
+            return Err(err("connect", "请输入网站的 HTTP 或 HTTPS 地址".into()));
+        }
+        #[cfg(target_os = "android")]
+        {
+            let host = u.host_str().unwrap_or_default();
+            if u.scheme() == "http" && !matches!(host, "localhost" | "127.0.0.1") {
+                return Err(err("connect", "安卓端远程直连请用 HTTPS,或改用 SSH 登录".into()));
+            }
+            android::check_network(&app, host).await.map_err(|m| err("connect", m))?;
+        }
         if u.scheme() == "http" {
             let (h, port) = (u.host_str().unwrap_or("localhost").to_string(), u.port_or_known_default().unwrap_or(80));
             if !probe_http(&h, port).await {
@@ -331,11 +399,38 @@ async fn connect(
         return Ok(u.to_string());
     }
 
+    #[cfg(target_os = "android")]
+    let credentials = {
+        android::check_network(&app, p.host.trim()).await.map_err(|m| err("connect", m))?;
+        let mut saved = if p.remember && private_key.is_none() && (p.auth == "key" || secret.is_none()) {
+            android::read(&app, &id).map_err(|m| err("auth", m))?
+        } else {
+            android::Credentials::default()
+        };
+        if secret.is_some() {
+            saved.secret = secret;
+        }
+        if p.auth == "key" && private_key.is_some() {
+            saved.private_key = private_key;
+        }
+        saved
+    };
+    #[cfg(target_os = "android")]
+    let secret = credentials.secret.clone();
+    #[cfg(desktop)]
     let secret = secret.filter(|s| !s.is_empty()).or_else(|| {
         if p.remember { keyring_entry(&p.id).and_then(|e| e.get_password().ok()) } else { None }
     });
     let auth = if p.auth == "key" {
-        tunnel::Auth::Key { path: p.key_path.clone(), passphrase: secret.clone() }
+        #[cfg(target_os = "android")]
+        {
+            let text = credentials.private_key.clone().ok_or_else(|| err("auth", "请选择私钥文件".into()))?;
+            tunnel::Auth::KeyText { text, passphrase: secret.clone() }
+        }
+        #[cfg(desktop)]
+        {
+            tunnel::Auth::Key { path: p.key_path.clone(), passphrase: secret.clone() }
+        }
     } else {
         match secret.clone() {
             Some(password) => tunnel::Auth::Password { password },
@@ -358,6 +453,13 @@ async fn connect(
         v
     })?;
 
+    #[cfg(target_os = "android")]
+    {
+        if p.remember {
+            android::write(&app, &id, Some(&credentials)).map_err(|m| err("connect", m))?;
+        }
+        android::foreground(&app, true).map_err(|m| err("connect", m))?;
+    }
     // 连上了才保存:确认过的指纹、记住的密码
     {
         let mut c = st.config.lock().unwrap();
@@ -366,6 +468,7 @@ async fn connect(
         }
         let _ = save_config(&app, &c);
     }
+    #[cfg(desktop)]
     if p.remember {
         if let (Some(s), Some(e)) = (secret.as_ref(), keyring_entry(&p.id)) {
             let _ = e.set_password(s);
@@ -498,6 +601,7 @@ fn remember_last(app: &AppHandle, st: &State<'_, AppState>, id: &str) {
     let _ = save_config(app, &c);
 }
 
+#[cfg(desktop)]
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -507,6 +611,7 @@ fn show_main(app: &AppHandle) {
 }
 
 /// 回到登录页(菜单 / 托盘"切换服务器")。连接保持着,登录页上可以回到网页或断开
+#[cfg(desktop)]
 fn back_to_login(app: &AppHandle) {
     show_main(app);
     if let Some(w) = app.get_webview_window("main") {
@@ -514,6 +619,7 @@ fn back_to_login(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 async fn check_update(app: AppHandle, manual: bool) {
     let auto = app.state::<AppState>().config.lock().unwrap().auto_update;
     let say = |kind: MessageDialogKind, msg: String| {
@@ -578,6 +684,7 @@ async fn check_update(app: AppHandle, manual: bool) {
         });
 }
 
+#[cfg(desktop)]
 fn build_menu(app: &AppHandle, auto_update: bool) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     let switch = MenuItemBuilder::with_id("switch", "切换服务器 / 端口转发…").accelerator("CmdOrCtrl+Shift+L").build(app)?;
     let reload = MenuItemBuilder::with_id("reload", "重新加载").accelerator("CmdOrCtrl+R").build(app)?;
@@ -604,6 +711,7 @@ fn build_menu(app: &AppHandle, auto_update: bool) -> tauri::Result<CheckMenuItem
 }
 
 /// 托盘图标:隐藏窗口后从这里找回来;单击显示窗口
+#[cfg(desktop)]
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItemBuilder::with_id("show", "显示 MeowNotebook").build(app)?;
     let switch = MenuItemBuilder::with_id("switch", "切换服务器 / 端口转发…").build(app)?;
@@ -625,6 +733,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "switch" => back_to_login(app),
@@ -653,36 +762,51 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(desktop)]
 fn dirs_downloads() -> Option<PathBuf> {
     tunnel::home().map(|h| h.join("Downloads"))
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android::plugin());
+    #[cfg(desktop)]
+    let builder = builder
         // 已经在运行时再打开:把原来的窗口显示出来(哪怕它被隐藏到了托盘)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
+    builder
         // 不要它注入的点击脚本:它拦下 _blank 链接去调原生接口,网站页面没有权限,点了没反应;交给下面的 on_new_window
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(|app| {
             let handle = app.handle().clone();
             let config = load_config(&handle);
-            let auto_item = build_menu(&handle, config.auto_update)?;
-            app.manage(AutoItem(auto_item));
+            #[cfg(desktop)]
+            {
+                let auto_item = build_menu(&handle, config.auto_update)?;
+                app.manage(AutoItem(auto_item));
+                build_tray(&handle)?;
+            }
             app.manage(AppState { config: Mutex::new(config), active: tokio::sync::Mutex::new(None) });
-            build_tray(&handle)?;
             // 窗口在这里建:要接管"新标签页打开"和下载,这两件事网页在普通浏览器里自己能做,在应用窗口里不行
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().expect("缺少 main 窗口配置");
+            #[cfg(desktop)]
             let opener = handle.clone();
             let nav_opener = handle.clone();
-            WebviewWindowBuilder::from_config(&handle, &conf)?
+            let window = WebviewWindowBuilder::from_config(&handle, &conf)?;
+            #[cfg(desktop)]
+            let window = window
                 // 新标签页 / 外部链接 → 系统浏览器(转发监听在本机,系统浏览器也能打开 localhost 的网址)
                 .on_new_window(move |url, _| {
                     tauri::async_runtime::spawn(open_link(opener.clone(), url));
                     NewWindowResponse::Deny
-                })
+                });
+            let window = window
                 // 兜底:网页里任何想把窗口带离网站的跳转(链接、脚本改地址)都改到系统浏览器打开,窗口留在原处
                 .on_navigation(move |url| {
                     if is_app_page(url) || SITE_ORIGIN.lock().unwrap().as_deref() == Some(url.origin().ascii_serialization().as_str()) {
@@ -692,35 +816,36 @@ pub fn run() {
                         tauri::async_runtime::spawn(open_link(nav_opener.clone(), url.clone()));
                     }
                     false
-                })
-                .on_download(|_, ev| {
-                    if let DownloadEvent::Requested { url, destination } = ev {
-                        let name = destination
-                            .file_name()
-                            .map(|n| n.to_owned())
-                            .or_else(|| url.path_segments().and_then(|mut s| s.next_back()).map(|s| s.into()))
-                            .unwrap_or_else(|| "download".into());
-                        if let Some(dir) = dirs_downloads() {
-                            *destination = dir.join(name);
-                        }
+                });
+            #[cfg(desktop)]
+            let window = window.on_download(|_, ev| {
+                if let DownloadEvent::Requested { url, destination } = ev {
+                    let name = destination
+                        .file_name()
+                        .map(|n| n.to_owned())
+                        .or_else(|| url.path_segments().and_then(|mut s| s.next_back()).map(|s| s.into()))
+                        .unwrap_or_else(|| "download".into());
+                    if let Some(dir) = dirs_downloads() {
+                        *destination = dir.join(name);
                     }
-                    true
-                })
-                .build()?;
+                }
+                true
+            });
+            window.build()?;
             // 启动后稍等再查更新,不和第一次连接抢时间
-            let h = handle.clone();
+            #[cfg(desktop)]
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                check_update(h, false).await;
+                check_update(handle, false).await;
             });
             Ok(())
         })
-        .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
             get_state,
             save_profile,
             delete_profile,
             set_options,
+            #[cfg(desktop)]
             import_ssh_hosts,
             connect,
             disconnect

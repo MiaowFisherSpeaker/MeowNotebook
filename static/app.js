@@ -3126,19 +3126,31 @@ function setEco(on) {
 }
 $('#eco').addEventListener('click', () => { setEco(!state.eco); toast(state.eco ? '节能模式已开' : '节能模式已关'); });
 // ---------- 设置:主题、节能、布局、版本与更新 ----------
-// 桌面客户端打开时网址带 ?shell=desktop&v=<版本>&ch=<通道>&srv=<服务器>&fw=<本机端口:远端主机:远端端口,…>&home=<登录页>
+// 客户端打开时带上平台、版本、服务器和转发列表。网站没有原生接口权限。
 const shell = (() => {
   const q = new URLSearchParams(location.search);
-  if (q.get('shell') !== 'desktop') return null;
+  const android = q.get('shell') === 'android';
+  if (!android && q.get('shell') !== 'desktop') return null;
   const fw = (q.get('fw') || '').split(',').filter(Boolean).map(x => {
     const m = x.match(/^(\d+):(.*):(\d+)$/); return m && { local: +m[1], host: m[2], remote: +m[3] };
   }).filter(Boolean);
-  return { v: q.get('v') || '?', ch: q.get('ch') === 'dev' ? '开发版' : '正式版', srv: q.get('srv') || '', fw, home: q.get('home') || '' };
+  const home = android ? 'https://tauri.localhost/index.html?manual=1' : q.get('home') || '';
+  return { android, v: q.get('v') || '?', ch: q.get('ch') === 'dev' ? '开发版' : q.get('ch') === 'test' ? '测试版' : '正式版', srv: q.get('srv') || '', fw, home };
 })();
 // 左下角"连接"按钮:连的是哪台服务器、转发了哪些端口;切换服务器 / 管理转发回到客户端的登录页
 if (shell) {
   const b = $('#conn-btn'), pop = $('#conn-pop');
   b.hidden = false;
+  if (shell.android) {
+    $('#set-shell-row span').textContent = 'Android 客户端';
+    // 手机没有左侧图标栏,在抽屉底部保留管理连接的入口。
+    const manage = document.createElement('button');
+    manage.id = 'conn-mobile';
+    manage.type = 'button';
+    manage.textContent = '服务器连接与端口转发';
+    manage.onclick = () => b.click();
+    $('#z-left').append(manage);
+  }
   const lines = shell.fw.length ? shell.fw.map((f, i) => `localhost:${f.local} → ${f.host}:${f.remote}${i ? '' : '(网页)'}`) : [location.host + '(直接打开)'];
   b.title = `已连接 ${shell.srv}\n` + lines.join('\n');
   let auto = null;  // 客户端自动转发的端口;null = 还没收到(旧版客户端没有这功能,或网站是旧的)
@@ -3148,7 +3160,7 @@ if (shell) {
     `<li><span class="k">自动</span><span>${f.local}${f.local !== f.remote ? ' → ' + f.remote : ''}</span><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>` +
     `<a href="http://localhost:${f.remote}/" data-remote-port="${f.remote}" target="_blank">打开</a></li>`).join('')}</ul>` : '<ul><li><span class="nm">现在没有</span></li></ul>');
   const draw = () => { pop.innerHTML = `<div class="t"><span class="dot live"></span>${esc(shell.srv || location.host)}</div>
-    <div class="sub2">桌面客户端 ${esc(shell.v)} · ${esc(shell.ch)} · ${shell.fw.length ? 'SSH 端口转发(ssh -L)' : '直接打开网址'}</div>
+    <div class="sub2">${shell.android ? 'Android' : '桌面客户端'} ${esc(shell.v)} · ${esc(shell.ch)} · ${shell.fw.length ? 'SSH 端口转发' : '直接打开网址'}</div>
     ${shell.fw.length ? `<ul>${shell.fw.map((f, i) => `<li><span class="k">${i ? '转发' : '网页'}</span><span>${f.local} → ${esc(f.host)}:${f.remote}</span>${i ? `<a href="http://localhost:${f.local}/" data-remote-port="${f.remote}" target="_blank">打开</a>` : ''}</li>`).join('')}</ul>` : ''}
     ${autoList()}
     ${shell.home ? '<button class="go btn-primary" id="conn-home">切换服务器 / 管理转发</button>' : ''}`; };
@@ -3169,9 +3181,9 @@ if (shell) {
     } catch { why = '连不上网站'; }
     if (!auto) draw();
   });
-  document.addEventListener('pointerdown', e => { if (!e.target.closest('#conn-pop, #conn-btn')) pop.hidden = true; });
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('#conn-pop, #conn-btn, #conn-mobile')) pop.hidden = true; });
   pop.addEventListener('click', e => {
-    if (e.target.closest('#conn-home')) location.href = shell.home;
+    if (e.target.closest('#conn-home')) location.replace(shell.home);
     const port = e.target.closest('[data-remote-port]')?.dataset.remotePort;
     if (+port === cliInfo('dsh')?.port) { e.preventDefault(); openDshWeb(); }
   });

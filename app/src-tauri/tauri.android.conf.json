@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "MeowNotebook",
+        "url": "index.html",
+        "useHttpsScheme": true
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "android": { "minSdkVersion": 24 }
+  }
+}
