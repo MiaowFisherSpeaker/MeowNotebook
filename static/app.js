@@ -14,12 +14,26 @@ function toast(msg, ms = 1400) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), ms);
 }
-// 请求带超时:网络差时请求可能挂很久,定时刷新会一个个叠起来;连续失败时右下角提示网络不稳定
+// 请求带超时:网络差时请求可能挂很久,定时刷新会一个个叠起来;连续失败时右下角提示网络不稳定。
+// 超时按"多久没收到新数据"算,不按总时长:慢网络下大的回复还在一点点到,中断了又得从头传,就永远传不完
 const net = { fails: 0 };
 async function api(url, opts = {}, ms = 15000) {
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
+  const ctl = new AbortController();
+  let timer = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await (await fetch(url, { ...opts, signal: ctl.signal })).json();
+    const res = await fetch(url, { ...opts, signal: ctl.signal });
+    let text = '';
+    if (res.body?.getReader) {
+      const rd = res.body.getReader(), dec = new TextDecoder();
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        clearTimeout(timer); timer = setTimeout(() => ctl.abort(), ms);
+        text += dec.decode(value, { stream: true });
+      }
+      text += dec.decode();
+    } else text = await res.text();
+    const r = JSON.parse(text);
     netState(true);
     return r;
   } catch (e) {
@@ -197,6 +211,9 @@ function mdToHTML(src) {
     try { return katex.renderToString(tex.trim(), { displayMode: display, throwOnError: false, strict: 'ignore', macros: { ...TEX_MACROS } }); }
     catch { return `<span class="math-err">${esc(tex)}</span>`; }
   });
+  // 5. 结构化引用块（> [引用 ...]）渲染为清晰引用卡片
+  html = html.replace(/<blockquote>\s*<p>\[引用 ([^\]<]+)\](?:<br\s*\/?>\s*|\s*<\/p>\s*<p>)?/g,
+    (_, tag) => `<blockquote class="quote-ref"><span class="quote-ref-tag">❝ ${tag}</span><p>`);
   return html;
 }
 
@@ -273,26 +290,32 @@ function toMD(n, ctx = {}) {
     default: return kids();
   }
 }
-// 当前选区克隆成 DOM(公式扩成整个、跨格选表格取整行并补表头);不在正文里返回 null
-function selectionBox() {
-  const sel = getSelection();
-  if (!sel.rangeCount || sel.isCollapsed) return null;
+// 把指定选区克隆成 DOM(公式扩成整个、跨格选表格取整行并补表头)
+function rangeToBox(range) {
   const elOf = n => n.nodeType === 1 ? n : n.parentElement;
-  const range = sel.getRangeAt(0).cloneRange();
-  const anc = elOf(range.commonAncestorContainer);
-  if (!$('#article').contains(anc)) return null;
+  const r = range.cloneRange();
+  const anc = elOf(r.commonAncestorContainer);
   const kx = n => { const k = elOf(n)?.closest('.katex'); return k?.closest('.katex-display') || k; };
-  const ks = kx(range.startContainer), ke = kx(range.endContainer);
-  if (ks) range.setStartBefore(ks);
-  if (ke) range.setEndAfter(ke);
+  const ks = kx(r.startContainer), ke = kx(r.endContainer);
+  if (ks) r.setStartBefore(ks);
+  if (ke) r.setEndAfter(ke);
   const box = document.createElement('div');
-  const tbl = anc.closest('table');
+  const tbl = anc?.closest('table');
   if (tbl && !anc.closest('td, th')) {
     const t = document.createElement('table');
-    [...tbl.rows].filter((r, i) => i === 0 || range.intersectsNode(r)).forEach(r => t.appendChild(r.cloneNode(true)));
+    [...tbl.rows].filter((row, i) => i === 0 || r.intersectsNode(row)).forEach(row => t.appendChild(row.cloneNode(true)));
     box.appendChild(t);
-  } else box.appendChild(range.cloneContents());
+  } else box.appendChild(r.cloneContents());
   return box;
+}
+function selectionBox(root = $('#article')) {
+  const sel = getSelection();
+  if (!sel.rangeCount || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const elOf = n => n.nodeType === 1 ? n : n.parentElement;
+  const anc = elOf(range.commonAncestorContainer);
+  if (!root || !root.contains(anc)) return null;
+  return rangeToBox(range);
 }
 
 // 右键菜单选好格式后借 execCommand('copy') 写剪贴板:非 https 访问时 navigator.clipboard 不可用,这条路都能用
@@ -302,10 +325,13 @@ document.addEventListener('copy', e => {
   for (const [type, data] of Object.entries(copyAs)) e.clipboardData.setData(type, data);
   copyAs = null; e.preventDefault();
 });
-function copyData(data, label) {
+function writeCopyData(data) {
   copyAs = data;
-  const ok = document.execCommand('copy');
-  copyAs = null;
+  try { return document.execCommand('copy'); }
+  finally { copyAs = null; }
+}
+function copyData(data, label) {
+  const ok = writeCopyData(data);
   toast(ok ? '已复制为 ' + label : '复制失败');
   return ok;
 }
@@ -323,29 +349,44 @@ document.addEventListener('click', e => {
 
 const cmenu = document.createElement('div');
 cmenu.id = 'cmenu'; cmenu.hidden = true;
-cmenu.innerHTML = '<button data-as="md">复制为 Markdown</button><button data-as="text">复制为纯文本</button><button data-as="html">复制为富文本</button>';
 document.body.appendChild(cmenu);
 cmenu.addEventListener('mousedown', e => e.preventDefault());  // 点菜单时保住选区
 cmenu.addEventListener('click', e => {
-  const as = e.target.dataset?.as; if (!as) return;
+  const act = e.target.dataset?.as; if (!act) return;
   cmenu.hidden = true;
-  const box = selectionBox(); if (!box) return;
-  if (as === 'md') copyData({ 'text/plain': toMD(box).replace(/\n{3,}/g, '\n\n').trim() }, 'Markdown');
-  else if (as === 'text') copyData({ 'text/plain': getSelection().toString() }, '纯文本');
+  if (act === 'quote-main') { const q = extractSelection(); if (q) { addMainQuote(q); getSelection()?.removeAllRanges(); } return; }
+  if (act === 'quote-side') { const q = extractSelection(); if (q) { addSideQuote(q); getSelection()?.removeAllRanges(); } return; }
+  if (act === 'side-new') { const q = extractSelection(); if (q) { openSideWithQuote(q); getSelection()?.removeAllRanges(); } return; }
+  const root = $('#side-msgs')?.contains(getSelection()?.anchorNode) ? $('#side-msgs')
+    : $('#change-diff')?.contains(getSelection()?.anchorNode) ? $('#change-diff') : $('#article');
+  const box = selectionBox(root); if (!box) return;
+  if (act === 'md') copyData({ 'text/plain': toMD(box).replace(/\n{3,}/g, '\n\n').trim() }, 'Markdown');
+  else if (act === 'text') copyData({ 'text/plain': getSelection().toString() }, '纯文本');
   else copyData({ 'text/html': box.innerHTML, 'text/plain': getSelection().toString() }, '富文本');
 });
 document.addEventListener('contextmenu', e => {
   cmenu.hidden = true;
-  if (e.shiftKey || !$('#article').contains(e.target) || !selectionBox()) return;  // Shift+右键 = 浏览器原生菜单
+  const inArt = $('#article')?.contains(e.target), inSide = $('#side-msgs')?.contains(e.target), inDiff = $('#change-diff')?.contains(e.target);
+  if (e.shiftKey || (!inArt && !inSide && !inDiff)) return;  // Shift+右键 = 浏览器原生菜单
+  const q = extractSelection();
+  if (!q) return;
   e.preventDefault();
+  hideSelPop();
+  const caps = quoteCapabilities(q);
+  const items = [];
+  if (caps.canMain) items.push('<button data-as="quote-main">❝ 引用到主对话</button>');
+  if (caps.canSideNew) items.push('<button data-as="side-new">⑂ 侧栏讨论此段</button>');
+  if (caps.canSideAdd) items.push('<button data-as="quote-side">❝ 引用到当前侧栏</button>');
+  items.push('<button data-as="md">复制为 Markdown</button><button data-as="text">复制为纯文本</button><button data-as="html">复制为富文本</button>');
+  cmenu.innerHTML = items.join('');
   cmenu.hidden = false;
   const { innerWidth: W, innerHeight: H } = window, r = cmenu.getBoundingClientRect();
   cmenu.style.left = Math.min(e.clientX, W - r.width - 4) + 'px';
   cmenu.style.top = Math.min(e.clientY, H - r.height - 4) + 'px';
 });
 document.addEventListener('mousedown', e => { if (!cmenu.contains(e.target)) cmenu.hidden = true; });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') cmenu.hidden = true; });
-$('#main').addEventListener('scroll', () => { cmenu.hidden = true; });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { cmenu.hidden = true; hideSelPop(); } });
+$('#main').addEventListener('scroll', () => { cmenu.hidden = true; hideSelPop(); });
 
 // ---------- 用什么命令行打开项目 / 思考强度 ----------
 // 全局一份,存在服务器上(data/cli.json),各个网页、桌面客户端共用;默认 Claude Code。
@@ -372,7 +413,7 @@ function renderCli() {
       `<svg class="ct-i"><use href="#i-cli-${esc(x.id)}"/></svg><span class="ct-l">${esc(x.id === 'claude' ? 'Claude' : x.label)}</span>` +
       `${x.available ? `<span class="ct-n">${st.n}</span>` : '<span class="ct-n off">未装</span>'}${dot}</button>`;
   }).join(''));
-  document.querySelectorAll('.proj-new').forEach(b => { b.title = `用 ${c?.label || 'Claude Code'} 在这个项目里新开会话`; });
+  document.querySelectorAll('.proj-new:not([data-worktree], [data-dsh-web])').forEach(b => { b.title = `用 ${c?.label || 'Claude Code'} 在这个项目里新开会话`; });
 }
 function setCli(r) {
   if (!r || r.error) return false;
@@ -448,6 +489,9 @@ document.addEventListener('click', e => {  // 点别处、点了其中一条:收
   document.querySelectorAll('.fork-menu[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.pop a')) d.open = false; });
 });
 
+const projectButtons = label => `<button class="proj-new" title="用 ${esc(label)} 在这个项目里新开会话">new</button>` +
+  '<button class="proj-new" data-worktree title="在独立 Git 工作树中新开会话">工作树</button>';
+
 function renderSessions() {
   if (!state.listLoaded) return;  // 列表还没取到:先空着,别显示"没有匹配的会话"
   const kw = $('#search').value.trim().toLowerCase();
@@ -456,14 +500,16 @@ function renderSessions() {
   renderCli();
   const groups = new Map(), allCwds = new Set();
   for (const s of state.sessions) {
-    if (s.cwd?.startsWith('/')) allCwds.add(s.cwd);
+    const cwd = s.project_cwd || s.cwd;
+    if (cwd?.startsWith('/')) allCwds.add(cwd);
     if (sessCli(s) !== cli.cur) continue;  // 每个命令行的会话分开列,不混在一起
     if (state.src !== 'all' && (s.via?.platform || 'local') !== state.src) continue;
-    if (kw && !`${s.title} ${s.first_q} ${s.cwd} ${s.id} ${s.via?.label || ''} ${(s.forks || []).map(f => f.title).join(' ')}`.toLowerCase().includes(kw)) continue;
-    if (!groups.has(s.cwd)) groups.set(s.cwd, []);
-    groups.get(s.cwd).push(s);
+    if (kw && !`${s.title} ${s.first_q} ${s.cwd} ${cwd} ${s.id} ${s.via?.label || ''} ${(s.forks || []).map(f => f.title).join(' ')}`.toLowerCase().includes(kw)) continue;
+    if (!groups.has(cwd)) groups.set(cwd, []);
+    groups.get(cwd).push(s);
   }
   const home = '/home/';
+  const label = cliInfo(cli.cur)?.label || 'Claude Code';
   const html = [...groups].map(([cwd, list]) => {
     const name = cwd.startsWith(home) ? '~/' + cwd.split('/').slice(3).join('/') : cwd;
     const cut = name.lastIndexOf('/') + 1;
@@ -471,20 +517,19 @@ function renderSessions() {
     const live = list.some(x => x.running) ? '<span class="dot live" title="有运行中的会话"></span>' : '';
     return `<div class="proj${col}" data-cwd="${esc(cwd)}" title="${esc(cwd)}"><span class="caret"></span>` +
       `<span class="pn"><span class="pp">${esc(name.slice(0, cut))}</span>${esc(name.slice(cut) || name)}</span>` +
-      (cwd.startsWith('/') ? `<button class="proj-new" title="用 ${esc(cliInfo(cli.cur)?.label || 'Claude Code')} 在这个项目里新开会话">new</button>` : '') +
+      (cwd.startsWith('/') ? projectButtons(label) : '') +
       `${live}<span class="cnt">${list.length}</span></div><div class="proj-list">` +
       list.map(s => `<a class="sess${s.id === state.sid ? ' on' : ''}" href="#/s/${s.id}">
         <div class="t">${esc(s.title)}</div>
-        <div class="m">${s.running ? statusBadge(s) : ''}${s.via ? `<span class="badge via" title="在 ${esc(s.via.label)} 里开的会话">${esc(s.via.label)}</span>` : ''}${s.active ? '<span class="dot live" title="记录正在更新"></span>' : ''}${fmtTime(s.mtime)} · ${s.questions} 问
-        ${s.noted ? '<span class="badge">整理版</span>' : ''}</div></a>${forkRows(s)}`).join('') + '</div>';
+        <div class="m">${s.running || s.waiting ? statusBadge(s) : ''}${s.archived ? '<span class="badge">Web 已归档</span>' : ''}${s.via ? `<span class="badge via" title="在 ${esc(s.via.label)} 里开的会话">${esc(s.via.label)}</span>` : ''}${s.active ? '<span class="dot live" title="记录正在更新"></span>' : ''}${fmtTime(s.mtime)} · ${s.questions} 问
+        ${s.project_cwd ? `<span class="badge" title="${esc(s.cwd)}">工作树</span>` : ''}${s.noted ? '<span class="badge">整理版</span>' : ''}${s.side_count ? `<span class="side-cnt" title="${s.side_count} 条侧栏讨论">⑂ ${s.side_count}</span>` : ''}</div></a>${forkRows(s)}`).join('') + '</div>';
   }).join('');
   // 别的项目(只有其他命令行的会话):收在底下,也能用当前命令行新开
-  const label = cliInfo(cli.cur)?.label || 'Claude Code';
   const others = kw ? [] : [...allCwds].filter(c => !groups.has(c)).sort();
   const other = others.length ? `<div class="proj-other-h">其他项目 · 用 ${esc(label)} 新开</div>` + others.map(cwd => {
     const name = cwd.startsWith('/home/') ? '~/' + cwd.split('/').slice(3).join('/') : cwd, cut = name.lastIndexOf('/') + 1;
     return `<div class="proj other" data-cwd="${esc(cwd)}" title="${esc(cwd)}"><span class="pn"><span class="pp">${esc(name.slice(0, cut))}</span>` +
-      `${esc(name.slice(cut) || name)}</span><button class="proj-new" title="用 ${esc(label)} 在这个项目里新开会话">new</button></div>`;
+      `${esc(name.slice(cut) || name)}</span>${projectButtons(label)}</div>`;
   }).join('') : '';
   const empty = kw ? '<div class="hint">没有匹配的会话</div>' : `<div class="hint sm">还没有 ${esc(label)} 的会话。<br>在下面的项目上点 new 开一个。</div>`;
   const start = cli.cur === 'dsh' && !kw && cliInfo('dsh')?.available
@@ -493,6 +538,7 @@ function renderSessions() {
 }
 // 运行中的会话:看它的终端画面,标出在回答 / 在等你选择 / 空闲(多个会话同时跑时一眼看出该去哪个)
 function statusBadge(s) {
+  if (s.waiting) return '<span class="badge wait">等待确认</span>';
   const scr = tv.bySid.get(s.id)?.screen;
   if (scr?.menu) return '<span class="badge wait" title="弹着菜单或在问你问题">等你选择</span>';
   if (scr?.busy || s.busy) return '<span class="badge busy">回答中</span>';
@@ -523,11 +569,14 @@ $('#sessions').addEventListener('click', async e => {
     const cwd = nb.hasAttribute('data-dsh-new') ? prompt('输入 DSH 会话的项目绝对路径', state.data?.meta.cwd || '')?.trim()
       : nb.closest('.proj').dataset.cwd;
     if (!cwd) return;
+    const worktree = nb.hasAttribute('data-worktree') ? prompt('从哪个 Git 提交开工作树？可填分支、标签或提交号。工作树从该提交开始。', 'HEAD') : undefined;
+    if (worktree === null) return;
     nb.disabled = true;
-    const r = await post('/api/terms/new', { cwd, cli: cli.cur }).catch(() => ({ error: '网络错误' }));
+    const r = await post('/api/terms/new', { cwd, cli: cli.cur, worktree }).catch(() => ({ error: '网络错误' }));
     nb.disabled = false;
     if (r.error) return toast(r.error);
     if (r.warning) toast(r.warning, 3500);
+    else if (r.worktree) toast(`已新建工作树 ${r.worktree.branch}`, 3000);
     await loadTerms();
     if (r.sid) { location.hash = '#/s/' + r.sid; if (narrow.matches) showSide(false); }
     if (r.cli === 'codex' && !panelShown('terminal')) showPanel('terminal');
@@ -830,9 +879,17 @@ async function loadSession(force = false, poll = false) {
   const sid = state.sid, seq = ++sess.seq;
   const v = force ? '' : (state.version || '');
   sess.inflight++;
-  const r = await api(`/api/session/${sid}?v=${encodeURIComponent(v)}`).catch(() => null);
+  const r = await api(`/api/session/${sid}?lite=1&v=${encodeURIComponent(v)}${state.jump ? '&at=' + state.jump : ''}`).catch(() => null);
   sess.inflight--;
-  if (!r || sid !== state.sid || seq < sess.applied) return;
+  if (sid !== state.sid || seq < sess.applied) return;
+  if (!r) {  // 第一次就没取到:以前一片空白也不重试
+    if (state.data || seq !== sess.seq) return;
+    $('#empty').hidden = true; $('#view').hidden = false;
+    $('#article').dataset.sid = '';
+    $('#article').innerHTML = '<div class="hint">没取到这个会话的内容(网络慢或断了),3 秒后自动重试…<br>点悬浮球可以看是服务器忙还是网络在丢包。</div>';
+    setTimeout(() => { if (state.sid === sid && !state.data && !sess.inflight) loadSession(true); }, 3000);
+    return;
+  }
   sess.applied = seq;
   if (state.data && !r.error && JSON.stringify(state.data.owner ?? null) !== JSON.stringify(r.owner ?? null)) {
     state.data.owner = r.owner; syncDock();
@@ -868,9 +925,51 @@ async function loadSession(force = false, poll = false) {
     if (first && (r.active || state.jump)) state.tab = 'raw';  // 进行中的会话、或指定了某一轮 → 原始问答
     renderSession();
   }
+  loadOlder();
   if (first) jumpToTurn();
   else if (atBottom && r.active && state.tab === 'raw') $('#main').scrollTop = $('#main').scrollHeight;
 }
+
+// 首次只有最近几轮是全文,更早的是占位(lite):一块一块往前补,补到哪画到哪。
+// 失败了 3 秒后接着补,已经补上的不用重来;点问题地图 / 搜索结果跳到占位的轮次时先补那一段
+const older = { busy: false, want: null, wantScroll: false };
+async function loadOlder() {
+  if (older.busy || document.hidden) return;
+  older.busy = true;
+  let retry = false;
+  try {
+    for (;;) {
+      const sid = state.sid, d = state.data;
+      if (!sid || !d || d.meta.id !== sid || !d.turns) return;
+      const lite = d.turns.filter(t => t.lite);
+      if (!lite.length) return;
+      let target = lite[lite.length - 1].n;
+      const want = older.want && d.turns[older.want - 1]?.lite ? older.want : null;
+      if (want) target = Math.min(want + 2, d.turns.length);
+      const r = await api(`/api/session/${sid}/turns?before=${target + 1}`).catch(() => null);
+      if (state.sid !== sid || !state.data || document.hidden) { if (state.sid !== sid) continue; return; }
+      if (!r?.turns?.length) { retry = true; return; }
+      const cur = state.data.turns, redraw = new Set();
+      for (const t of r.turns) if (cur[t.n - 1]?.lite) { cur[t.n - 1] = t; redraw.add(t.n); }
+      if (!redraw.size) { retry = true; return; }
+      const keep = shownTab() === 'raw' && readingTurn(), top = $('#main').scrollTop;
+      patchSession(redraw, cur.length);
+      const el = keep && document.getElementById('t' + keep.n);
+      if (el && !(want && redraw.has(want))) {  // 上方的内容变高了:正在看的位置不动
+        const dy = el.getBoundingClientRect().top - readLine() - keep.off;
+        if (Math.abs(dy) >= 1) { anchor.mute = Date.now() + 200; $('#main').scrollTop += dy; }
+      }
+      if (want && redraw.has(want)) {
+        older.want = null;
+        if (Math.abs($('#main').scrollTop - top) < 4) document.getElementById('t' + want)?.scrollIntoView({ block: 'start' });
+      }
+    }
+  } finally {
+    older.busy = false;
+    if (retry) setTimeout(loadOlder, 3000);
+  }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadOlder(); });
 
 function renderHead() {
   const { meta, turns, note, active } = state.data;
@@ -878,6 +977,7 @@ function renderHead() {
   $('#empty').hidden = true; $('#view').hidden = false;
   $('#view').classList.remove('stars', 'file', 'summary'); $('#star-link').classList.remove('on'); $('#sum-link').classList.remove('on');
   fs.lastCwd = meta.cwd;
+  if (panelShown('changes')) loadChanges();
   $('#title').textContent = meta.title;
   document.title = meta.title + ' · MeowNotebook';
   fs.uploadContext = !meta.fork && meta.cwd ? { sid: meta.id, cwd: meta.cwd } : null;
@@ -889,6 +989,7 @@ function renderHead() {
   setHTML($('#brief'), [
     active ? '<span class="dot live" title="记录更新中 · 自动刷新"></span>' : '', `<span>${meta.questions} 问</span>`,
     fk ? `<span class="fork-of">⑂ 从 <a href="#/s/${esc(fk.parent)}">${esc(fk.parent_title || fk.parent)}</a> 分出 · 只读</span>` : '',
+    !fk && meta.forked_from ? `<span class="fork-of">⑂ 分叉自 <a href="#/s/${esc(meta.forked_from)}">${esc(state.sessions.find(x => x.id === meta.forked_from)?.title || meta.forked_from.slice(0, 8))}</a></span>` : '',
     forks.length ? forkMenu(forks) : '',
     note && state.tab === 'note' ? '<span class="badge">整理版</span>' : '',
   ].join(''));
@@ -907,6 +1008,7 @@ function renderHead() {
   if (isDsh) $('#s-actions [data-copy="notes"]').hidden = true;
   $('#dsh-note').hidden = !isDsh || !meta.questions;
   if (!$('#dsh-note').disabled) $('#dsh-note').textContent = note ? '重新生成整理版' : '生成整理版';
+  syncSideForSession();
   const noteBtn = $('#tabs [data-tab=note]');
   noteBtn.disabled = !note;
   renderSendNote();
@@ -925,7 +1027,9 @@ function renderSession() {
   const tab = note ? state.tab : 'raw';
   tabBtns(tab);
   if (state.data.pending) {
-    $('#article').innerHTML = '<div class="hint">新会话,还没有提问。<br>在下方的输入框里开始对话,问答会实时显示在这里。</div>';
+    $('#article').innerHTML = state.data.dsh && !state.data.dsh.blank
+      ? '<div class="hint">已连接 DSH Web，正在同步会话记录…</div>'
+      : '<div class="hint">新会话,还没有提问。<br>在下方的输入框里开始对话,问答会实时显示在这里。</div>';
     $('#toc').innerHTML = '';
   } else if (tab === 'note') renderNote(note);
   else {
@@ -969,7 +1073,7 @@ function readingTurn() {
 function patchSession(redraw, oldCount) {
   const { turns, note, active, meta } = state.data;
   renderHead();
-  if ((note && state.tab === 'note') || state.data.pending) return;  // 整理版页面不受原始记录变化影响
+  if ((note && state.tab === 'note') || state.data.pending) return syncDock();  // 整理版页面不受原始记录变化影响
   if (turns.length < oldCount || !$('#article').querySelector('.turn')) return renderSession();
   const showProc = $('#show-process').checked, showMisc = $('#show-misc').checked;
   const last = turns[turns.length - 1];
@@ -1002,8 +1106,8 @@ function patchSession(redraw, oldCount) {
   syncDock();
 }
 const mapItems = turns => turns.filter(t => t.kind === 'question').flatMap(t => [
-  { id: 't' + t.n, n: t.n, text: t.q.replace(/\s+/g, ' ').slice(0, 240), len: t.q.length },
-  ...(t.follows || []).map((x, k) => ({ id: `t${t.n}-${k + 1}`, n: `${t.n}-${k + 1}`, text: x.q.replace(/\s+/g, ' ').slice(0, 240), len: x.q.length, lv: 3 })),
+  { id: 't' + t.n, n: t.n, text: t.q.replace(/\s+/g, ' ').slice(0, 240), len: t.qlen ?? t.q.length },
+  ...(t.follows || []).map((x, k) => ({ id: `t${t.n}-${k + 1}`, n: `${t.n}-${k + 1}`, text: x.q.replace(/\s+/g, ' ').slice(0, 240), len: x.qlen ?? x.q.length, lv: 3 })),
 ]);
 
 // 打开会话时定位:指定的轮次,否则最新一问
@@ -1011,6 +1115,7 @@ function jumpToTurn() {
   if (!state.data) return;
   const want = state.jump;
   state.jump = null;
+  if (want && state.data.turns?.[want - 1]?.lite) { older.want = want; loadOlder(); }
   if ((state.tab === 'note' && state.data.note) && !want) return;
   const qs = state.data.turns.filter(t => t.kind === 'question');
   const n = want ?? qs[qs.length - 1]?.n;
@@ -1059,11 +1164,17 @@ function rawHTML(turns, active, showProc, showMisc, sid, last = turns[turns.leng
       : `<div class="md">${t.kind === 'question' ? renderMD(t.q) : `<code>${esc(t.q)}</code>`}</div>`;
     const pending = active && t === last && (!t.texts.length || fl.at(-1)?.at === t.texts.length);  // 追问之后还没有回答也算
     const forks = forksIn(t);
+    const isCodex = state.data?.meta?.cli === 'codex' && !state.data?.meta?.fork;
+    const qActs = t.kind === 'question' && sid
+      ? `<span class="turn-acts"><button type="button" class="turn-act" data-q-turn="${t.n}" data-q-part="q" title="引用这条提问到输入框">❝ 引用</button>${isCodex ? `<button type="button" class="turn-act" data-side-turn="${t.n}" title="从第 #${t.n} 轮原生态分叉开启侧栏讨论">⑂ 侧栏</button>` : ''}</span>${starBtn(sid, t.ts)}`
+      : '';
+    const aActs = sid
+      ? `<span class="sp"></span><span class="turn-acts"><button type="button" class="turn-act" data-q-turn="${t.n}" data-q-part="a" title="引用这条回答到输入框">❝ 引用</button>${isCodex ? `<button type="button" class="turn-act" data-side-turn="${t.n}" title="从第 #${t.n} 轮原生态分叉开启侧栏讨论">⑂ 侧栏讨论</button>` : ''}</span>`
+      : '';
     return `<section class="turn" id="t${t.n}">
-      <div class="q ${t.kind}"><div class="lab"><span>#${t.n} ${label[t.kind] || t.kind}</span><span>${fmtTime(t.ts)}</span><span class="sp"></span>${
-        t.kind === 'question' && sid ? starBtn(sid, t.ts) : ''}</div>${q}${sid && t.q_images?.length ? imgGrid(sid, t.q_images) : ''}</div>
-      ${t.texts.length || t.notes.length || t.images?.length || fl.length || pending ? `<div class="a">
-        <div class="lab"><span>答</span>${t.tools ? `<span>${t.tools} 次工具调用</span>` : ''}</div>
+      <div class="q ${t.kind}"><div class="lab"><span>#${t.n} ${label[t.kind] || t.kind}</span><span>${fmtTime(t.ts)}</span><span class="sp"></span>${qActs}</div>${q}${sid && t.q_images?.length ? imgGrid(sid, t.q_images) : ''}</div>
+      ${t.lite ? '<div class="a"><div class="pending">内容加载中…</div></div>' : t.texts.length || t.notes.length || t.images?.length || fl.length || pending ? `<div class="a">
+        <div class="lab"><span>答</span>${t.tools ? `<span>${t.tools} 次工具调用</span>` : ''}${aActs}</div>
         ${body}
         ${sid && t.images?.length ? `<details class="proc imgsec"><summary>工具图片 ${t.images.length} 张</summary>${imgGrid(sid, t.images)}</details>` : ''}
         ${t.reasoning?.length ? `<details class="proc"${showProc ? ' open' : ''}><summary>思考 ${t.reasoning.length} 段</summary>${t.reasoning.map(n => `<div class="md">${renderMD(n)}</div>`).join('')}</details>` : ''}
@@ -1219,6 +1330,8 @@ function hidePop() {
   }, 200);
 }
 function goMap(i) {
+  const n = +String(qmap.items[i]?.id).match(/^t(\d+)/)?.[1];
+  if (n && state.data?.turns?.[n - 1]?.lite) { older.want = n; loadOlder(); }
   if (!mapTarget(i)) flushFill();  // 要去的那一轮还没补画到
   mapTarget(i)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -1400,6 +1513,80 @@ function cmSaveDraft(now) {
 }
 addEventListener('pagehide', () => cmSaveDraft(true));
 document.addEventListener('visibilitychange', () => { if (document.hidden) cmSaveDraft(true); });
+$('#dsh-archived button').addEventListener('click', async () => {
+  const sid = cm.sid;
+  const result = await post(`/api/dsh/${sid}/unarchive`, {}).catch(() => ({ error: '网络错误' }));
+  if (result.error) toast(result.error, 4000);
+  if (state.sid === sid) loadSession(false, true);
+});
+
+function renderDshInputs(ds) {
+  $('#dsh-archived').hidden = !ds?.archived;
+  const box = $('#dsh-inputs'), requests = ds?.requests || [];
+  box.hidden = !requests.length;
+  // Keep drafts and focus when another request arrives or disappears.
+  if (box.dataset.sid !== cm.sid) {
+    box.replaceChildren();
+    box.dataset.sid = cm.sid;
+  }
+  const cards = new Map([...box.children].map(card => [card.dataset.event, card]));
+  for (const { eventId, event, request, arguments: args } of requests) {
+    let card = cards.get(eventId);
+    cards.delete(eventId);
+    if (!card) {
+      card = document.createElement('section');
+      card.dataset.event = eventId;
+      card.innerHTML = dshRequestHTML(event, request, eventId);
+      box.append(card);
+    }
+    const pre = $('pre', card);
+    if (pre.hidden && args != null) {
+      pre.textContent = typeof args === 'string' ? args : JSON.stringify(args, null, 2);
+      pre.hidden = false;
+    }
+  }
+  for (const card of cards.values()) card.remove();
+}
+
+function dshRequestHTML(event, request, eventId) {
+  const tool = '<pre hidden></pre>';
+  let content;
+  if (event === 'approval/request') {
+    const reason = request.displayReason?.['zh-CN'] || request.reason || request.displayReason?.en;
+    content = `<strong>请求使用 ${esc(request.toolName)}</strong><p>${esc(reason)}</p>${tool}
+      <button data-answer="rejected">拒绝</button>
+      <button class="primary" data-answer="allowed-once">仅允许这一次</button>`;
+  } else {
+    content = request.questions.map((q, i) => {
+      const intent = q.intent?.kind === 'approval' ? q.intent : null;
+      const choices = (q.options || []).filter(o => !intent || [intent.approve, intent.reject].includes(o.label));
+      return `<fieldset><legend>${esc(q.question)}</legend>${q.detail ? `<p>${esc(q.detail)}</p>` : ''}
+        ${choices.map(o => `<label><input type="${q.multiSelect ? 'checkbox' : 'radio'}" name="${esc(eventId)}-${i}"
+          value="${esc(o.label)}"> ${esc(o.label)} ${esc(o.description)}</label>`).join('')}
+        ${intent ? '' : '<textarea rows="2" placeholder="输入自己的回答"></textarea>'}</fieldset>`;
+    }).join('') + tool + '<button class="primary" data-answer="questions">提交选择</button>';
+  }
+  return content;
+}
+
+$('#dsh-inputs').addEventListener('click', async e => {
+  const button = e.target.closest('[data-answer]');
+  if (!button) return;
+  const sid = cm.sid, card = button.closest('section');
+  const value = button.dataset.answer === 'questions' ? [...card.querySelectorAll('fieldset')].map(field => ({
+    selected: [...field.querySelectorAll('input:checked')].map(el => el.value),
+    custom: $('textarea', field)?.value || '',
+  })) : button.dataset.answer;
+  card.querySelectorAll('button').forEach(el => el.disabled = true);
+  const result = await post(`/api/dsh/${sid}/answer`, { eventId: card.dataset.event, value })
+    .catch(() => ({ error: '网络错误，请检查请求是否仍在等待' }));
+  if (result.error) {
+    toast(result.error, 4000);
+    card.querySelectorAll('button').forEach(el => el.disabled = false);
+  }
+  if (state.sid === sid) loadSession(false, true);
+});
+
 function renderComposer() {
   const box = $('#composer');
   const show = !!state.data && !state.data.meta?.fork && !$('#view').hidden && !$('#view').matches('.file, .stars, .summary');
@@ -1413,7 +1600,9 @@ function renderComposer() {
     cmText.value = localGet(draftKey(sid), ''); cmAutosize();
     loadQueue(sid);
   }
+  renderMainQuotes();
   const t = tv.bySid.get(sid), ds = state.data.dsh;
+  renderDshInputs(ds);
   const scr = ds ? { busy: ds.running, ready: ds.online } : t?.screen;
   const tcli = t?.cli || state.data.meta.cli || 'claude', who = cliName(tcli);
   const canSteer = tcli === 'claude' || !!cliInfo(tcli)?.steer;
@@ -1434,18 +1623,18 @@ function renderComposer() {
   renderModelChip();
   const st = $('#cm-status');
   let msg, warn = false;
-  if (blocked) { msg = esc(ds ? (ds.error || 'DSH 正在等你确认或作答，请打开 DSH Web。') : owner.message); warn = true; }
+  if (blocked) { msg = esc(ds ? (ds.error || (ds.requests?.length ? 'DSH 正在等待你的选择 ↑' : '正在获取 DSH 请求，若未显示可打开 DSH Web。')) : owner.message); warn = true; }
   else if (cm.sending) msg = '发送中…';
   else if (cm.err) { msg = esc(cm.err); warn = true; }
   else if (scr?.menu) { msg = `${esc(who)} 在等你选择 ↑`; warn = true; }
   else if (scr?.busy) msg = `<span class="dot live"></span>${esc(who)} 正在回答 · 发出的消息先排队` + (canSteer ? ',点排队那条的"引导"可以马上插进当前回答' : '');
   else if (cm.sentAt && Date.now() - cm.sentAt < 6000) msg = esc(cm.note || '已发送');
-  else if (ds) msg = 'DSH · 可以发送消息';
+  else if (ds) msg = ds.blank ? '发送首条消息后，DSH Web 才会在项目中列出此会话' : 'DSH · 可以发送消息';
   else if (!t) msg = owner?.job ? '发送后接入 cc 后台会话' : `未运行 · 发送第一条消息时以 <code>${resumeCmd()}</code> 在后台启动 ${esc(who)}`;
   else if (scr && !scr.ready) msg = `${esc(who)} 还没准备好(启动中?)`;
   else msg = `<span class="dot live"></span>运行中 · ${esc(t.name)}`;
   st.innerHTML = msg; st.classList.toggle('warn', warn); st.title = st.textContent;
-  $('#cm-term').textContent = ds ? '打开 DSH Web' : panelShown('terminal') ? '收起终端' : '打开终端';
+  $('#cm-term').textContent = ds ? '在 DSH Web 打开此会话' : panelShown('terminal') ? '收起终端' : '打开终端';
   $('#cm-term').title = ds ? '在 DSH Web 中使用模型设置、权限确认和插件' : '打开 / 收起终端(Ctrl/⌘+J)';
   const menu = scr?.menu, mel = $('#cm-menu');
   const free = menu ? menu.options.findIndex(o => FREE_RE.test(o.text)) : -1;
@@ -1466,7 +1655,7 @@ const sg = { info: null, sid: null, items: [], i: 0, mode: null, open: false, bu
 const EFFORT_ZH = { low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高', ultra: '极限', minimal: '最少' };
 async function loadSessionCli(sid) {
   const r = await api(`/api/sessions/${sid}/cli`).catch(() => null);
-  if (r && !r.error && sid === state.data?.meta.id) { sg.info = r; sg.sid = sid; renderModelChip(); }
+  if (r && !r.error && sid === state.data?.meta.id) { sg.info = r; sg.sid = sid; renderModelChip(); syncSideModels(); }
 }
 function curModel() {  // 正在运行的终端记着自己的模型 / 强度;没在运行时是下次启动要用的
   const t = tv.bySid.get(state.data?.meta.id), i = sg.info;
@@ -1843,14 +2032,16 @@ $('#cm-save').addEventListener('click', async () => {
 });
 
 async function sendMsg(mode = 'queue') {
-  const text = cmText.value;
+  const rawText = cmText.value;
   if (cm.sending || !state.data || cmText.disabled) return;
   const sid = state.data.meta.id, id = crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now();
   if (fileTransfers.pending(sid)) return toast('请等文件就绪，或移除未传完的文件');
   const entries = fileTransfers.ready(sid);
-  if (!text.trim() && !entries.length) return;
+  const quotes = mainQuotes.get(sid) || [];
+  if (!rawText.trim() && !entries.length && !quotes.length) return;
   if (entries.length && tv.bySid.get(sid)?.screen?.menu) return toast('请先完成终端里的选择，再发附件');
-  if (!entries.length && await slashIntercept(text)) return;
+  if (!entries.length && !quotes.length && await slashIntercept(rawText)) return;
+  const text = quotes.length ? formatQuotesPrompt(quotes, rawText) : rawText;
   const uploads = entries.filter(row => row.token).map(row => row.token);
   const files = entries.filter(row => row.path).map(row => row.path);
   const action = entries.length ? 'send-with-files' : 'send';
@@ -1866,10 +2057,11 @@ async function sendMsg(mode = 'queue') {
   cm.sending = false;
   if (r && !r.error) {
     fileTransfers.sent(sentSid);
+    if (quotes.length) { mainQuotes.delete(sentSid); renderMainQuotes(); }
     if (cm.sid === sentSid) {
-      if (cmText.value === text) { cmText.value = ''; cmAutosize(); }
+      if (cmText.value === rawText) { cmText.value = ''; cmAutosize(); }
       cmSaveDraft(true);
-    } else if (localGet(draftKey(sentSid), '') === text) {
+    } else if (localGet(draftKey(sentSid), '') === rawText) {
       localSet(draftKey(sentSid), '');
     }
     if (r.answered && r.multi) toast('已填入并勾选,选好后点 Next / Submit', 2500);
@@ -1949,16 +2141,16 @@ dropFiles($('#composer'), () => !$('#cm-add-file').disabled, addChatFiles);
 for (const type of ['dragover', 'drop']) document.addEventListener(type, e => {
   if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault();
 });
-async function openDshWeb() {
+async function openDshWeb(sid) {
   if (!shell) {
-    window.open('/dsh', '_blank', 'noopener');
+    window.open(sid ? '/dsh?sid=' + encodeURIComponent(sid) : '/dsh', '_blank', 'noopener');
     return;
   }
-  const result = await post('/api/dsh/web', {}).catch(() => ({ error: '网络错误' }));
+  const result = await post('/api/dsh/web', { sid }).catch(() => ({ error: '网络错误' }));
   if (result.error) return toast(result.error, 3500);
   location.assign(result.url);
 }
-$('#cm-term').addEventListener('click', () => state.data?.meta.cli === 'dsh' ? openDshWeb() : showPanel('terminal', true));
+$('#cm-term').addEventListener('click', () => state.data?.meta.cli === 'dsh' ? openDshWeb(state.data.meta.id) : showPanel('terminal', true));
 $('#cm-menu').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.i != null) cmKeys({ choose: +b.dataset.i });
@@ -2055,6 +2247,29 @@ function agyLinkProvider(terminal, cwd) {
   } };
 }
 
+async function copyTermSelection() {
+  const text = tv.term?.getSelection();
+  if (!text) return toast('请先选中终端文字。若鼠标由远端接管，按住 Shift 拖动。', 2500);
+  try {
+    if (!writeCopyData({ 'text/plain': text })) await navigator.clipboard.writeText(text);
+    toast('已复制到本机剪贴板');
+  } catch { toast('复制失败'); }
+}
+
+$('#dock-copy').addEventListener('mousedown', e => e.preventDefault());
+$('#dock-copy').addEventListener('click', copyTermSelection);
+$('#dock-paste').addEventListener('click', async () => {
+  const terminal = tv.term;
+  if (!terminal) return;
+  terminal.focus();
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch { if (terminal === tv.term) toast('请使用 Ctrl+V / ⌘V 粘贴本机剪贴板', 2500); return; }
+  if (terminal !== tv.term) return;
+  if (text) terminal.paste(text);
+  else toast('本机剪贴板里没有文本');
+});
+
 async function attachTerm({ name, cli, cwd }) {
   detachTerm();
   tv.name = name;
@@ -2089,6 +2304,13 @@ async function attachTerm({ name, cli, cwd }) {
     if (keylog) console.log(e.type, e.key, e.keyCode, e.isComposing);
     if (e.type !== 'keydown') return true;
     tv.mark = tv.dataN;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.isComposing) {
+      const key = e.key.toLowerCase();
+      if (key === 'v') return false;  // 交给浏览器触发 paste，xterm 会把剪贴板文本送进远端
+      if (key === 'c' && tv.term.hasSelection()) {
+        e.preventDefault(); copyTermSelection(); return false;
+      }
+    }
     return e.keyCode !== 229;
   });
   tv.term.textarea.addEventListener('input', e => {
@@ -2305,6 +2527,63 @@ fileTransfers.connect(() => {
   renderProjectTransfers();
 }, row => {
   if (row.directory === fs.dir) loadDir(fs.dir);
+});
+
+// ---------- 当前会话的 Git 工作区 ----------
+const changes = { cwd: '', result: null, statusId: 0, diffId: 0 };
+const changeLabels = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' };
+
+async function loadChanges(force = false) {
+  const cwd = state.data?.meta.cwd || changes.cwd;
+  if (!cwd || (!force && cwd === changes.cwd)) return;
+  const id = ++changes.statusId;
+  changes.diffId++;
+  changes.cwd = cwd; changes.result = null;
+  const list = $('#change-list'), refresh = $('#change-refresh');
+  $('#change-branch').textContent = '';
+  $('#change-cwd').textContent = cwd;
+  $('#change-diff').hidden = true;
+  list.className = 'hint'; list.textContent = '读取 Git 改动…';
+  refresh.disabled = true;
+  const result = await api(`/api/workspace?cwd=${encodeURIComponent(cwd)}`).catch(() => ({ error: '无法读取 Git 状态' }));
+  if (id !== changes.statusId) return;
+  refresh.disabled = false;
+  if (result.error || !result.available) { list.textContent = result.error || '此会话目录不在 Git 工作区内。'; return; }
+  changes.result = result;
+  $('#change-branch').textContent = result.branch;
+  if (!result.files.length) { list.textContent = '工作区干净。'; return; }
+  list.className = '';
+  const button = (i, scope) => `<button type="button" data-change-file="${i}" data-scope="${scope}">${changeLabels[scope]}</button>`;
+  list.innerHTML = result.files.map((file, i) => {
+    const name = file.previous ? `${file.previous} → ${file.path}` : file.path;
+    const path = result.root + '/' + file.path;
+    const title = file.staged === 'D' || file.unstaged === 'D' ? `<span class="change-name">${esc(name)}</span>`
+      : `<a class="change-name" title="打开文件预览" href="${esc(fileHref(path))}">${esc(name)}</a>`;
+    const buttons = file.untracked ? button(i, 'untracked')
+      : (file.staged !== ' ' ? button(i, 'staged') : '') + (file.unstaged !== ' ' ? button(i, 'unstaged') : '');
+    return `<div class="change-row">${title}${buttons}</div>`;
+  }).join('') + (result.total > result.files.length ? `<div class="hint">只显示 ${result.total} 项中的前 ${result.files.length} 项。</div>` : '');
+}
+
+$('#change-refresh').addEventListener('click', () => loadChanges(true));
+$('#change-list').addEventListener('click', async e => {
+  const b = e.target.closest('[data-change-file]');
+  const file = b && changes.result?.files[+b.dataset.changeFile];
+  if (!file) return;
+  const id = ++changes.diffId, scope = b.dataset.scope, box = $('#change-diff');
+  box.hidden = false; box.textContent = '读取差异…';
+  const query = new URLSearchParams({ cwd: changes.cwd, path: file.path, previous: file.previous, scope });
+  const result = await api(`/api/workspace/diff?${query}`).catch(() => ({ error: '无法读取差异' }));
+  if (id !== changes.diffId) return;
+  if (result.error) { box.textContent = result.error; return; }
+  const patch = result.diff.split('\n').map(line => {
+    const color = /^\+(?!\+\+)/.test(line) ? 'add' : /^-(?!--)/.test(line) ? 'del' : '';
+    return color ? `<span class="${color}">${esc(line)}</span>` : esc(line);
+  }).join('\n');
+  box.innerHTML = `<strong>${esc(file.path)} · ${changeLabels[scope]}</strong>` +
+    (result.diff ? `<pre><code>${patch}</code></pre>` : '<p class="muted">这项改动已更新，或没有可显示的文本差异。</p>') +
+    (result.truncated ? '<p class="muted">差异过长，只显示开头。</p>' : '');
+  box.scrollIntoView({ block: 'nearest' });
 });
 
 // SVG:左边代码、右边图,中间的分隔条可以拖(双击恢复各一半,拖到头只看一边)。
@@ -2671,14 +2950,16 @@ const narrow = matchMedia('(max-width: 900px)');
 const PANELS = {
   sessions: { title: '会话', icon: 'chat' },
   files: { title: '文件', icon: 'folder' },
+  changes: { title: '改动', icon: 'changes' },
+  side: { title: '侧栏讨论', icon: 'side' },
   terminal: { title: '终端', icon: 'term' },
 };
 const ZONE_NAMES = { left: '左侧', right: '右侧', bottom: '底部' };
-const SIZE = { left: [200, 640], right: [280, 1400], bottom: [120, 2000] };
+const SIZE = { left: [200, 640], right: [320, 1400], bottom: [120, 2000] };
 function defaultLayout() {
   return { v: 2, zones: {
     left: { panels: ['sessions', 'files'], active: 'sessions', open: true, size: 300 },
-    right: { panels: [], active: null, open: true, size: 560 },
+    right: { panels: ['changes', 'side'], active: 'changes', open: false, size: 520 },
     bottom: { panels: ['terminal'], active: 'terminal', open: false, size: 300 },
   } };
 }
@@ -2688,7 +2969,7 @@ function loadLayout() {
   if (!l || !(l.v >= 1)) {  // 从旧版本迁移:终端位置 / 尺寸、侧栏开关、侧栏标签
     l = defaultLayout();
     const z = l.zones;
-    if (localGet('dockPos', '') === 'right') { z.bottom.panels = []; z.bottom.active = null; z.right.panels = ['terminal']; z.right.active = 'terminal'; }
+    if (localGet('dockPos', '') === 'right') { z.bottom.panels = []; z.bottom.active = null; z.right.panels.push('terminal'); z.right.active = 'terminal'; z.right.open = true; }
     const w = +localGet('dockW', '0'), h = +localGet('dockH', '0');
     if (w) z.right.size = w;
     if (h) z.bottom.size = h + 31;  // 旧版只记终端本身的高度,新版含标题栏
@@ -2709,6 +2990,7 @@ function loadLayout() {
   const d = defaultLayout().zones;
   for (const p of Object.keys(PANELS)) if (!seen.has(p)) {
     const zn = Object.keys(d).find(k => d[k].panels.includes(p));
+    if ((p === 'changes' || p === 'side') && !l.zones[zn].panels.length) l.zones[zn].open = false;
     l.zones[zn].panels.push(p); l.zones[zn].active ||= p;
   }
   return l;
@@ -2751,6 +3033,8 @@ function renderZones() {
       `<button class="zbtn" data-act="close" title="收起${zn === 'bottom' ? '(Ctrl/⌘+J)' : zn === 'left' ? '(Ctrl/⌘+B)' : ''}"><svg class="i"><use href="#i-min"/></svg></button>`;
   }
   document.querySelectorAll('#rail [data-panel]').forEach(b => b.classList.toggle('on', panelShown(b.dataset.panel)));
+  if (panelShown('changes')) loadChanges();
+  if (panelShown('side')) onSideShown();
   setZoneInfo();
   requestAnimationFrame(() => { fitTerm(); layoutMap(); spy(); syncDock(); });  // 终端显示 / 收起 → 连上 / 断开
 }
@@ -2773,6 +3057,7 @@ function showPanel(p, toggle = false) {
   saveLayout(); renderZones();
   if (panelShown(p)) {
     if (p === 'files') onFilesShown();
+    if (p === 'side') onSideShown();
     if (p === 'terminal') setTimeout(() => tv.term?.focus(), 50);
     if (p === 'sessions' && !toggle) $('#search').focus();
   }
@@ -3043,7 +3328,7 @@ function route() {
   const c = sid && tabset.cache.get(sid);
   if (sid) openTab(sid); else renderTabbar();
   renderSessions();
-  if (c) { restore(c); loadSession(false); }  // 缓存过:原样放回,只取增量
+  if (c) { restore(c); loadSession(false); loadOlder(); }  // 缓存过:原样放回,只取增量
   else { $('#main').scrollTop = 0; loadSession(true); }
 }
 window.addEventListener('hashchange', () => { route(); reportFocus(); });
@@ -3082,14 +3367,26 @@ function connectLive() {
       live.ok = true; netState(true);
       loadTerms(); loadSessions(); loadSession(false, true); reportFocus();  // 服务器可能刚重启过,不记得选中的会话
       loadDrafts(); if (cm.sid) loadQueue(cm.sid);
+      if (!$('#settings').hidden || codexAcc.ballOpen) loadCodexAccounts();
+      if (sideChat.parentSid && panelShown('side')) loadSides(sideChat.parentSid, sideChat.activeId);
       window.groupsHello?.();
       return;
     }
     if (ev.terms) onTerms(ev.terms);
+    if (ev.dsh?.length) {
+      if (document.hidden) live.missed = true;
+      else {
+        if (ev.dsh.includes(state.sid)) loadSession();
+        // A list fetch that began before this event may still carry the old badge.
+        Promise.resolve(sessionsReq).then(loadSessions);
+      }
+    }
     if (ev.changed) onChanged(ev.changed);
     if (ev.group || ev.groups) window.groupsEvent?.(ev);
     if (ev.queue && ev.queue.sid === cm.sid) { cm.queue = ev.queue.items; renderComposer(); }
     if (ev.drafts) loadDrafts();
+    if (ev.codex_accounts) onCodexAccountsEvent();
+    if (ev.codex_side) onCodexSideEvent(ev.codex_side);
   };
   es.onerror = () => { live.ok = false; };
 }
@@ -3108,7 +3405,7 @@ const tick = { n: 0, full: Date.now() };
 setInterval(() => {
   if (document.hidden || (eco() && ++tick.n % 2)) return;
   if (state.data?.meta.cli === 'dsh' || (!live.ok && (state.data?.active || tv.name))) loadSession(false, true);
-  if (!live.ok) loadTerms();
+  if (!live.ok) { loadTerms(); if (sideChat.detail?.running) refreshActiveSide(sideChat.activeId); }
 }, 3000);
 setInterval(() => {
   if (document.hidden || Date.now() - tick.full < (eco() ? 60000 : 15000) - 1000) return;
@@ -3189,7 +3486,7 @@ if (shell) {
   });
 }
 // ---------- 悬浮球:到服务器的延迟、三个 agent 的额度 ----------
-const ball = { el: $('#ball'), pop: $('#ball-pop'), rtt: [], agents: null, timer: 0, pingT: 0, pinging: false, fast: 0 };
+const ball = { el: $('#ball'), pop: $('#ball-pop'), rtt: [], agents: null, load: null, loadT: 0, loading: false, timer: 0, pingT: 0, pinging: false, fast: 0 };
 const ballOn = () => localGet('ball', '1') === '1';
 const rttColor = ms => ms == null ? 'var(--danger)' : ms < 150 ? 'var(--live)' : ms < 500 ? '#d97706' : 'var(--danger)';
 const usedColor = u => u >= 90 ? 'var(--danger)' : u >= 70 ? '#d97706' : 'var(--live)';
@@ -3221,6 +3518,31 @@ async function ballQuota(why) {
   clearTimeout(ball.fast);
   if (r.agents.some(a => a.busy)) ball.fast = setTimeout(ballQuota, 3000);  // 正在查:等结果
 }
+async function ballLoad() {
+  if (!ballOn() || document.hidden || ball.loading) return;
+  ball.loading = true; ball.loadT = Date.now();
+  const r = await api('/api/load').catch(() => null);
+  ball.loading = false;
+  ball.load = r?.verdict ? { ...r, at: Date.now() } : r?.error === 'not found' ? { old: true } : ball.load;  // 网站是旧版
+  drawBall();
+}
+const gb = b => b >= 1 << 30 ? (b / (1 << 30)).toFixed(1) + ' GB' : Math.round(b / (1 << 20)) + ' MB';
+const verdictColor = l => ({ ok: 'var(--live)', warn: '#d97706', bad: 'var(--danger)' })[l?.verdict?.[0]] || 'var(--muted)';
+function loadHTML() {
+  const l = ball.load;
+  if (!l) return '<div class="bp-h"><b>服务器负载</b></div><div class="bp-sub">读取中…</div>';
+  if (l.old) return '<div class="bp-h"><b>服务器负载</b></div><div class="bp-sub">网站还是旧版,重启后才支持</div>';
+  const bar = (k, u, v, r = '') => `<div class="bp-w"><span class="k">${k}</span><i class="ci-bar"><i style="width:${Math.min(100, u)}%;background:${usedColor(u)}"></i></i><span class="v">${v}</span><span class="r">${r}</span></div>`;
+  const m = l.mem, d = l.disk, k = l.link, stale = Date.now() - l.at > 90000;
+  return `<div class="bp-h"><b>服务器负载</b><span class="sp"></span><span class="bp-sub">${stale ? fmtTime(l.at / 1000) : ''}</span></div>
+    <div class="bp-verdict" style="color:${verdictColor(l)}">${esc(l.verdict[1])}</div>` +
+    (l.cpu != null ? bar('CPU', l.cpu, Math.round(l.cpu) + '%', `${l.ncpu} 核 · load ${l.load ? l.load.join(' / ') : '–'}${l.iowait >= 5 ? ` · 等磁盘 ${Math.round(l.iowait)}%` : ''}`) : '') +
+    (m ? bar('内存', 100 * (1 - m.avail / m.total), gb(m.total - m.avail) + ' / ' + gb(m.total), m.swap_total ? `交换区 ${gb(m.swap_used)} / ${gb(m.swap_total)}` : '') : '') +
+    (d ? bar('磁盘', 100 * (1 - d.free / d.total), '剩 ' + gb(d.free)) : '') +
+    (k ? `<div class="bp-w"><span class="k">SSH 链路</span><span></span><span class="v" style="color:${k.loss >= 8 ? 'var(--danger)' : k.loss >= 3 ? '#d97706' : ''}">${k.loss == null ? '数据太少' : `重传 ${k.loss}%`}</span>` +
+      `<span class="r">${k.conns} 条连接 · ${k.recent ? '最近一分钟' : '连上以来'}发 ${k.sent} 包、重传 ${k.retrans} · 往返 ${k.rtt} ms</span></div>` : '') +
+    (l.top.length ? `<div class="bp-sub bp-top">${l.top.map(p => `<span>${esc(p.name)} <i>${p.pid}</i> · CPU ${Math.round(p.cpu)}% · ${gb(p.rss)}</span>`).join('')}</div>` : '');
+}
 function drawBall() {
   const ms = ball.rtt.at(-1), m = ball.el.querySelector('.ms');
   m.textContent = !ball.rtt.length ? '–' : ms == null ? '断开' : ms < 1000 ? ms + 'ms' : (ms / 1000).toFixed(1) + 's';
@@ -3228,9 +3550,347 @@ function drawBall() {
   const tops = (ball.agents || []).map(a => ({ a, u: a.windows.length ? Math.max(...a.windows.map(winUsed)) : null }));
   setHTML(ball.el.querySelector('.bars'), tops.map(({ a, u }) =>
     `<i><b style="height:${u == null ? 0 : Math.max(6, u)}%;background:${usedColor(u || 0)}"></b><s>${esc(ballShort(a.id))}</s></i>`).join(''));
-  ball.el.title = ['到服务器 ' + m.textContent, ...tops.map(({ a, u }) => `${a.label} ${u == null ? '暂无数据' : `最紧的一项已用 ${Math.round(u)}%`}`)].join('\n');
+  ball.el.classList.toggle('hot', ball.load?.verdict?.[0] === 'bad');
+  ball.el.title = ['到服务器 ' + m.textContent, ...(ball.load?.verdict ? [ball.load.verdict[1]] : []), ...tops.map(({ a, u }) => `${a.label} ${u == null ? '暂无数据' : `最紧的一项已用 ${Math.round(u)}%`}`)].join('\n');
   if (!ball.pop.hidden) drawBallPop();
 }
+// ---------- Codex 多账号切换 ----------
+const codexAcc = {
+  state: null, loading: false, switching: '', ballOpen: false,
+  pendingStop: null, blockError: '', renaming: '', confirmDelete: '', adding: false, loginPoll: 0,
+};
+function copyPlain(text, msg = '已复制') {
+  if (!text) return;
+  if (writeCopyData({ 'text/plain': text })) { toast(msg); return; }
+  navigator.clipboard?.writeText(text).then(() => toast(msg)).catch(() => toast('复制失败'));
+}
+function cxShortWin(name) {
+  return name === '5 小时' ? '5h' : name === '本周' ? '周' : name;
+}
+function cxQuotaInline(q, compact = false) {
+  if (!q?.windows?.length) return '';
+  return q.windows.map(w => {
+    const u = Math.round(winUsed(w));
+    const nm = compact ? cxShortWin(w.name) : w.name;
+    return compact
+      ? `<span style="color:${usedColor(u)}">${esc(nm)} ${u}%</span>`
+      : `<span class="cx-q-chip" style="color:${usedColor(u)}">${esc(nm)} ${u}%</span>`;
+  }).join(compact ? ' · ' : '');
+}
+function cxPendingStopHTML(inBall = false) {
+  const p = codexAcc.pendingStop;
+  if (!p) return '';
+  const terms = p.processes?.notebook_terms || [];
+  const busy = codexAcc.switching === p.id;
+  return `<div class="cx-box warn">
+    <div>切换到 <b>${esc(p.label)}</b> 前，需先结束 ${terms.length} 个 MeowNotebook 内的 Codex 终端：</div>
+    ${terms.length ? `<ul class="cx-terms">${terms.map(t => `<li>${esc(t.title || t.name)}</li>`).join('')}</ul>` : ''}
+    <div class="bp-sub">会话记录全部保留，发消息时会自动以新账号继续；当前账号的最新 token 会先同步存档。</div>
+    <div class="cx-box-acts">
+      <button type="button" data-cx-cancel-stop ${busy ? 'disabled' : ''}>取消</button>
+      <button type="button" class="btn-primary" data-cx-confirm-stop ${busy ? 'disabled' : ''}>${busy ? '切换中…' : (inBall ? '结束终端并切换' : '结束以上终端并切换')}</button>
+    </div>
+  </div>`;
+}
+function ballCodexSwitcherHTML() {
+  const st = codexAcc.state;
+  if (!st) return `<div class="bp-cx"><div class="bp-sub">${codexAcc.loading ? '读取账号列表…' : '暂无账号信息'}</div></div>`;
+  const dupEmails = new Set();
+  const seenEmails = new Set();
+  for (const a of st.accounts || []) {
+    if (!a.email) continue;
+    const k = a.email.toLowerCase();
+    if (seenEmails.has(k)) dupEmails.add(k); else seenEmails.add(k);
+  }
+  const rows = (st.accounts || []).map(a => {
+    const busy = codexAcc.switching === a.id;
+    const subParts = [];
+    if (a.email && a.email !== a.label) subParts.push(a.email);
+    if (a.account_id_short && (dupEmails.has((a.email || '').toLowerCase()) || !a.email)) subParts.push('..' + a.account_id_short);
+    const qHtml = cxQuotaInline(a.quota, true);
+    const dis = a.active || !st.store_ok || !!codexAcc.switching;
+    return `<button type="button" class="bp-cx-row${a.active ? ' active' : ''}" data-cx-switch="${esc(a.id)}" ${dis ? 'disabled' : ''}>
+      <i class="bp-cx-dot"></i>
+      <span class="bp-cx-main">
+        <span class="bp-cx-name"><span>${esc(a.label)}</span>${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}</span>
+        ${subParts.length ? `<span class="bp-cx-sub">${esc(subParts.join(' · '))}</span>` : ''}
+      </span>
+      <span class="bp-cx-q">${busy ? '切换中…' : (qHtml || (a.active ? '<span class="bp-sub">当前</span>' : '<span class="bp-sub">切换</span>'))}</span>
+    </button>`;
+  }).join('');
+  return `<div class="bp-cx">
+    ${!st.store_ok ? `<div class="bp-err">${esc(st.store_error || '凭据模式不支持')}</div>` : ''}
+    ${st.active && !st.active_saved ? `<div class="bp-cx-note"><span>当前登录尚未存档</span><span class="sp"></span><button type="button" class="link" data-cx-save-cur>保存当前</button></div>` : ''}
+    ${rows ? `<div class="bp-cx-list">${rows}</div>` : '<div class="bp-sub">还没有已保存的账号，点下方「管理 / 添加」开始。</div>'}
+    ${cxPendingStopHTML(true)}
+    ${codexAcc.blockError ? `<div class="bp-err" style="margin-top:5px">${esc(codexAcc.blockError)}</div>` : ''}
+    <div class="bp-cx-foot">
+      <span class="bp-sub">${st.login?.status === 'waiting' ? '正在登录新账号…' : '只换 auth.json'}</span>
+      <span class="sp"></span>
+      <button type="button" class="link" data-cx-manage>管理 / 添加账号…</button>
+    </div>
+  </div>`;
+}
+function syncCodexLoginPoll() {
+  clearTimeout(codexAcc.loginPoll);
+  const st = codexAcc.state?.login?.status;
+  if (st === 'starting' || st === 'waiting') {
+    codexAcc.loginPoll = setTimeout(() => {
+      if (!$('#settings').hidden || codexAcc.ballOpen || codexAcc.state?.login?.status === 'starting' || codexAcc.state?.login?.status === 'waiting') {
+        loadCodexAccounts();
+      }
+    }, 2000);
+  }
+}
+async function loadCodexAccounts() {
+  codexAcc.loading = true;
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden && codexAcc.ballOpen) drawBallPop();
+  const r = await api('/api/codex/accounts').catch(() => null);
+  codexAcc.loading = false;
+  if (r && !r.error) {
+    codexAcc.state = r;
+    syncCodexLoginPoll();
+  }
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+  return r;
+}
+function onCodexAccountsEvent() {
+  if (ballOn()) ballQuota();
+  if (!$('#settings').hidden || codexAcc.ballOpen || codexAcc.state?.login) loadCodexAccounts();
+}
+function codexAccLabel(id) {
+  return codexAcc.state?.accounts?.find(a => a.id === id)?.label || id;
+}
+async function switchCodexAccount(id, stopNotebookTerms = false) {
+  if (!id || codexAcc.switching) return;
+  codexAcc.switching = id;
+  codexAcc.blockError = '';
+  if (!stopNotebookTerms) codexAcc.pendingStop = null;
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+  const r = await post('/api/codex/accounts/switch', { id, stop_notebook_terms: stopNotebookTerms }).catch(() => ({ error: '网络错误' }));
+  codexAcc.switching = '';
+  if (r.blocked) {
+    if (r.can_stop_notebook) {
+      codexAcc.pendingStop = { id, label: codexAccLabel(id), processes: r.processes, error: r.error };
+    } else {
+      codexAcc.pendingStop = null;
+      codexAcc.blockError = r.error || '检测到正在运行的 Codex 进程';
+      toast(codexAcc.blockError, 4500);
+    }
+  } else if (r.error) {
+    codexAcc.pendingStop = null;
+    codexAcc.blockError = r.error;
+    toast('切换失败：' + r.error, 4500);
+  } else {
+    codexAcc.pendingStop = null;
+    codexAcc.blockError = '';
+    if (r.state) codexAcc.state = r.state;
+    const lbl = r.account?.label || codexAccLabel(id);
+    if (r.already_active) toast(`当前已经是 ${lbl}`);
+    else toast(`已切换到 ${lbl}${r.daemon_restarted ? '（已重启 daemon）' : ''}`, 2600);
+    if (r.daemon_warning) setTimeout(() => toast(r.daemon_warning, 4500), 2700);
+    if (r.stopped_terms?.length) loadTerms();
+    if (ballOn()) ballQuota();
+  }
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+}
+async function saveCurrentCodexAccount(label = '') {
+  const r = await post('/api/codex/accounts/save', label ? { label } : {}).catch(() => ({ error: '网络错误' }));
+  if (r.error) { toast('保存失败：' + r.error, 4000); return; }
+  if (r.state) codexAcc.state = r.state;
+  codexAcc.blockError = '';
+  toast(`已保存当前账号：${r.account?.label || ''}`);
+  if (ballOn()) ballQuota();
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+}
+async function renameCodexAccount(id, label) {
+  const clean = (label || '').trim();
+  if (!clean) { toast('备注名不能为空'); return; }
+  const r = await post('/api/codex/accounts/rename', { id, label: clean }).catch(() => ({ error: '网络错误' }));
+  if (r.error) { toast('修改失败：' + r.error, 4000); return; }
+  codexAcc.renaming = '';
+  if (r.state) codexAcc.state = r.state;
+  toast('已更新备注名');
+  if (ballOn()) ballQuota();
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+}
+async function deleteCodexAccount(id) {
+  const r = await post('/api/codex/accounts/delete', { id }).catch(() => ({ error: '网络错误' }));
+  if (r.error) { toast('删除失败：' + r.error, 4000); return; }
+  codexAcc.confirmDelete = '';
+  if (r.state) codexAcc.state = r.state;
+  toast(`已删除存档 ${r.label || ''}（未登出当前登录）`, 2400);
+  if (ballOn()) ballQuota();
+  if (!$('#settings').hidden) renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+}
+async function startCodexLogin(label = '', restart = false) {
+  codexAcc.blockError = '';
+  const r = await post('/api/codex/login/start', { label: (label || '').trim() || null, restart }).catch(() => ({ error: '网络错误' }));
+  if (r.error) { toast('启动登录失败：' + r.error, 4500); return; }
+  codexAcc.adding = false;
+  if (codexAcc.state) codexAcc.state = { ...codexAcc.state, login: r.login };
+  syncCodexLoginPoll();
+  renderCodexSettings();
+  loadCodexAccounts();
+}
+async function cancelCodexLogin() {
+  clearTimeout(codexAcc.loginPoll);
+  await post('/api/codex/login/cancel').catch(() => {});
+  if (codexAcc.state) codexAcc.state = { ...codexAcc.state, login: null };
+  renderCodexSettings();
+  if (!ball.pop.hidden) drawBallPop();
+}
+function renderCodexSettings() {
+  const box = $('#set-codex');
+  if (!box) return;
+  const st = codexAcc.state;
+  if (!st) {
+    box.innerHTML = `<p class="tip">${codexAcc.loading ? '正在读取 Codex 账号状态…' : '无法读取 Codex 账号状态，网站重启到新版后生效。'}</p>`;
+    return;
+  }
+  const ageText = at => {
+    if (!at) return '';
+    const m = Math.round((Date.now() / 1000 - at) / 60);
+    return m < 1 ? '刚刚' : m < 60 ? `${m} 分钟前` : fmtTime(at);
+  };
+  let html = `<p class="tip">只切换 <code>auth.json</code> 快照，不改 <code>config.toml</code>，无常驻服务；切号前自动同步当前最新 token。</p>`;
+  if (!st.available) {
+    html += `<div class="cx-box warn">服务器上未检测到 <code>codex</code> 命令，安装 Codex CLI 后即可添加和切换账号。</div>`;
+  }
+  if (!st.store_ok) {
+    html += `<div class="cx-box err">${esc(st.store_error)}</div>`;
+  }
+  if (st.live_error) {
+    html += `<div class="cx-box warn">读取当前登录文件异常：${esc(st.live_error)}</div>`;
+  }
+  if (st.active && !st.active_saved) {
+    html += `<div class="cx-box">当前登录 <b>${esc(st.active.label)}</b>${st.active.plan ? ` <span class="badge">${esc(st.active.plan)}</span>` : ''} 尚未存档到账号库。
+      <div class="cx-box-acts"><button type="button" class="btn-primary" data-cx-save-cur ${!st.store_ok ? 'disabled' : ''}>保存当前账号</button></div></div>`;
+  }
+
+  const login = st.login;
+  const loginActive = login && (login.status === 'starting' || login.status === 'waiting');
+  html += `<div class="cx-bar">
+    <button type="button" class="btn-primary" data-cx-add-toggle ${!st.available || !st.store_ok || loginActive ? 'disabled' : ''}>+ 添加新账号</button>
+    ${st.active && st.active_saved ? `<button type="button" data-cx-save-cur ${!st.store_ok ? 'disabled' : ''} title="把当前 ~/.codex/auth.json 立即同步到存档">同步当前</button>` : ''}
+    <span class="sp"></span>
+    <button type="button" data-cx-refresh ${codexAcc.loading ? 'disabled' : ''}>${codexAcc.loading ? '刷新中…' : '刷新'}</button>
+  </div>`;
+
+  if (codexAcc.adding && !loginActive) {
+    html += `<form class="cx-form" id="cx-add-form">
+      <input type="text" id="cx-add-label" maxlength="48" placeholder="备注名（可选，如 工作号 / 个人号，留空用邮箱）">
+      <button type="submit" class="btn-primary">开始登录</button>
+      <button type="button" data-cx-add-cancel>取消</button>
+    </form>`;
+  }
+
+  if (login) {
+    if (login.status === 'starting') {
+      html += `<div class="cx-box">正在独立临时目录启动 <code>codex login --device-auth</code>（不影响当前登录）…
+        <div class="cx-box-acts"><button type="button" data-cx-login-cancel>取消</button></div></div>`;
+    } else if (login.status === 'waiting') {
+      const safeUrl = /^https:\/\//i.test(login.url || '') ? login.url : '';
+      html += `<div class="cx-box">
+        <div><b>添加新账号（device-auth）</b>${login.label ? ` · 备注：${esc(login.label)}` : ''}</div>
+        <div class="cx-login-step"><span>1. 打开链接：</span>${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(safeUrl)}</a>` : '<span>获取中…</span>'}</div>
+        <div class="cx-login-step"><span>2. 输入代码：</span><span class="cx-code">${esc(login.code || '…')}</span>${login.code ? `<button type="button" data-cx-copy-code="${esc(login.code)}">复制代码</button>` : ''}</div>
+        <div class="bp-sub">在浏览器完成登录授权后会自动导入存档，不会改动你当前正在用的账号（15 分钟内有效）。</div>
+        <div class="cx-box-acts"><button type="button" data-cx-login-cancel>取消登录</button></div>
+      </div>`;
+    } else if (login.status === 'done') {
+      const a = login.account;
+      html += `<div class="cx-box ok">
+        <div>已成功添加账号：<b>${esc(a?.label || '')}</b>${a?.email && a.email !== a.label ? `（${esc(a.email)}）` : ''}${a?.plan ? ` <span class="badge">${esc(a.plan)}</span>` : ''}</div>
+        <div class="cx-box-acts">
+          ${a && !a.active ? `<button type="button" class="btn-primary" data-cx-switch="${esc(a.id)}">立即切换到此账号</button>` : ''}
+          <button type="button" data-cx-login-cancel>关闭</button>
+        </div>
+      </div>`;
+    } else if (login.status === 'error') {
+      html += `<div class="cx-box err">
+        <div>添加账号失败：${esc(login.error || '未知错误')}</div>
+        <div class="cx-box-acts">
+          <button type="button" data-cx-login-retry>重试</button>
+          <button type="button" data-cx-login-cancel>关闭</button>
+        </div>
+      </div>`;
+    }
+  }
+
+  html += cxPendingStopHTML(false);
+  if (codexAcc.blockError) {
+    html += `<div class="cx-box err">${esc(codexAcc.blockError)}</div>`;
+  }
+
+  if (st.accounts.length) {
+    html += `<div class="cx-list">` + st.accounts.map(a => {
+      const busy = codexAcc.switching === a.id;
+      const isRen = codexAcc.renaming === a.id;
+      const isDel = codexAcc.confirmDelete === a.id;
+      const metaParts = [];
+      if (a.email && a.email !== a.label) metaParts.push(esc(a.email));
+      if (a.account_id_short) metaParts.push(`ID ..${esc(a.account_id_short)}`);
+      if (a.auth_mode && a.auth_mode !== 'chatgpt') metaParts.push(esc(a.auth_mode));
+      const qHtml = cxQuotaInline(a.quota, false);
+      const qAge = a.quota?.at ? `<span class="bp-sub">额度 ${esc(ageText(a.quota.at))}</span>` : '';
+      return `<div class="cx-item${a.active ? ' active' : ''}">
+        <div class="cx-top">
+          <i class="bp-cx-dot" style="background:${a.active ? 'var(--live)' : 'var(--line-2)'}"></i>
+          ${isRen
+            ? `<form class="cx-ren" data-cx-ren-form="${esc(a.id)}"><input type="text" maxlength="48" value="${esc(a.label)}" aria-label="备注名"><button type="submit" class="btn-primary">保存</button><button type="button" data-cx-ren-cancel>取消</button></form>`
+            : `<span class="cx-label" title="${esc(a.label)}">${esc(a.label)}</span>
+               ${a.active ? '<span class="badge run">当前</span>' : ''}
+               ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}
+               <span class="sp"></span>
+               <span class="cx-acts">
+                 ${a.active ? '' : `<button type="button" class="btn-primary" data-cx-switch="${esc(a.id)}" ${!st.store_ok || !!codexAcc.switching ? 'disabled' : ''}>${busy ? '切换中…' : '切换'}</button>`}
+                 <button type="button" data-cx-ren="${esc(a.id)}">改名</button>
+                 ${isDel
+                   ? `<button type="button" class="danger" data-cx-del-ok="${esc(a.id)}">确认删除</button><button type="button" data-cx-del-no>取消</button>`
+                   : `<button type="button" data-cx-del="${esc(a.id)}" title="仅删除存档，不会登出当前登录">删除</button>`}
+               </span>`}
+        </div>
+        ${(metaParts.length || qHtml) ? `<div class="cx-meta">${metaParts.map(x => `<span>${x}</span>`).join('')}${qHtml}${qAge}</div>` : ''}
+      </div>`;
+    }).join('') + `</div>`;
+  } else {
+    html += `<p class="tip">还没有已保存的账号。可以点击「保存当前账号」存档当前登录，或点击「+ 添加新账号」添加新账号。</p>`;
+  }
+
+  const pr = st.processes || {};
+  const procItems = [];
+  if (pr.notebook_terms?.length) {
+    procItems.push(`<li><b>Notebook Codex 终端（${pr.notebook_terms.length}）</b>：${esc(pr.notebook_terms.map(t => t.title || t.name).join('、'))}（切号时可一键结束，记录保留）</li>`);
+  }
+  if (pr.group_runs?.length) {
+    procItems.push(`<li><b>群聊 Codex 任务（${pr.group_runs.length}）</b>：正在发言，需等结束后再切号</li>`);
+  }
+  if (pr.external?.length) {
+    procItems.push(`<li><b>外部 Codex 进程（${pr.external.length}）</b>：PID ${esc(pr.external.map(p => p.pid).join(', '))}（请先在外部终端或 IDE 关闭后再切号）</li>`);
+  }
+  if (pr.daemon?.length) {
+    procItems.push(`<li><b>codex app-server daemon</b>：运行中，切号后会自动重启加载新凭据</li>`);
+  }
+  if (procItems.length) {
+    html += `<div class="cx-procs"><b>当前运行中的 Codex 进程</b><ul>${procItems.join('')}</ul></div>`;
+  }
+
+  box.innerHTML = html;
+  if (codexAcc.adding) $('#cx-add-label')?.focus();
+  if (codexAcc.renaming) {
+    const inp = box.querySelector('.cx-ren input');
+    if (inp) { inp.focus(); inp.select(); }
+  }
+}
+
 function drawBallPop() {
   const ok = ball.rtt.filter(x => x != null), lost = ball.rtt.length - ok.length, top = Math.max(100, ...ok), now = ball.rtt.at(-1);
   const avg = ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null;
@@ -3239,11 +3899,19 @@ function drawBallPop() {
   setHTML(ball.pop, `<div class="bp-h"><b>到服务器的延迟</b><span class="sp"></span><b style="color:${rttColor(now)}">${ball.rtt.length ? now == null ? '没有响应' : now + ' ms' : '测量中'}</b></div>
     <div class="bp-spark">${ball.rtt.map(x => `<i style="height:${x == null ? 100 : Math.max(6, x / top * 100)}%;background:${rttColor(x)}"></i>`).join('')}</div>
     <div class="bp-sub">最近 ${ball.rtt.length} 次${avg != null ? ` · 平均 ${avg} · 最低 ${Math.min(...ok)} · 最高 ${Math.max(...ok)} ms` : ''}${lost ? ` · 失败 ${lost} 次` : ''}</div>
-    <div class="bp-h"><b>额度</b><span class="sp"></span><button class="link" data-refresh ${busy ? 'disabled' : ''}>${busy ? '正在查…' : '刷新'}</button></div>` +
-    (ball.agents == null ? '<div class="bp-sub">读取中…</div>' : !ball.agents.length ? '<div class="bp-sub">读不到额度:网络不通、网站还没重启到新版本,或服务器上没装这几个命令行。</div>' : ball.agents.map(a =>
-      `<div class="bp-a"><div class="bp-n"><svg class="ct-i"><use href="#i-cli-${esc(a.id)}"/></svg><b>${esc(a.label)}</b>${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}<span class="sp"></span><span class="bp-sub">${a.busy ? '正在查…' : a.at ? age(a) : ''}</span></div>` +
-      a.windows.map(w => { const u = winUsed(w); return `<div class="bp-w"><span class="k">${esc(w.name)}</span><i class="ci-bar"><i style="width:${u}%;background:${usedColor(u)}"></i></i><span class="v">已用 ${Math.round(u)}%</span><span class="r">${esc(untilText(w))}</span></div>`; }).join('') +
-      (a.error ? `<div class="bp-err">${a.windows.length ? '这次没查到,上面是旧数据:' : '没查到:'}${esc(a.error)}</div>` : !a.windows.length && !a.busy ? '<div class="bp-sub">还没查过,点"刷新"</div>' : '') + '</div>').join('')));
+    ${loadHTML()}
+    <div class="bp-h bp-sec"><b>额度</b><span class="sp"></span><button class="link" data-refresh ${busy ? 'disabled' : ''}>${busy ? '正在查…' : '刷新'}</button></div>` +
+    (ball.agents == null ? '<div class="bp-sub">读取中…</div>' : !ball.agents.length ? '<div class="bp-sub">读不到额度:网络不通、网站还没重启到新版本,或服务器上没装这几个命令行。</div>' : ball.agents.map(a => {
+      const cxAcc = a.id === 'codex' ? (codexAcc.state?.active || a.account) : null;
+      const cxHead = a.id === 'codex'
+        ? (cxAcc ? `<span class="bp-acc-pill" title="${esc(cxAcc.email || cxAcc.label)}${cxAcc.saved === false ? '（未存档）' : ''}">${esc(cxAcc.label)}</span>` : '') +
+          `<button type="button" class="bp-acc-btn" data-cx-toggle>${codexAcc.ballOpen ? '收起' : '切号'}</button>`
+        : '';
+      return `<div class="bp-a"><div class="bp-n"><svg class="ct-i"><use href="#i-cli-${esc(a.id)}"/></svg><b>${esc(a.label)}</b>${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}${cxHead}<span class="sp"></span><span class="bp-sub">${a.busy ? '正在查…' : a.at ? age(a) : ''}</span></div>` +
+        (a.id === 'codex' && codexAcc.ballOpen ? ballCodexSwitcherHTML() : '') +
+        a.windows.map(w => { const u = winUsed(w); return `<div class="bp-w"><span class="k">${esc(w.name)}</span><i class="ci-bar"><i style="width:${u}%;background:${usedColor(u)}"></i></i><span class="v">已用 ${Math.round(u)}%</span><span class="r">${esc(untilText(w))}</span></div>`; }).join('') +
+        (a.error ? `<div class="bp-err">${a.windows.length ? '这次没查到,上面是旧数据:' : '没查到:'}${esc(a.error)}</div>` : !a.windows.length && !a.busy ? '<div class="bp-sub">还没查过,点"刷新"</div>' : '') + '</div>';
+    }).join('')));
   placeBallPop();
 }
 function placeBall(x, y) {
@@ -3282,10 +3950,26 @@ function ballHome() {
   ball.el.addEventListener('click', () => {
     if (moved) { moved = false; return; }
     ball.pop.hidden = !ball.pop.hidden;
-    if (!ball.pop.hidden) { drawBallPop(); ballPing(); ballQuota('open'); }
+    if (!ball.pop.hidden) { drawBallPop(); ballPing(); ballLoad(); ballQuota('open'); if (codexAcc.ballOpen) loadCodexAccounts(); }
   });
   document.addEventListener('pointerdown', e => { if (!e.target.closest('#ball, #ball-pop')) ball.pop.hidden = true; });
-  ball.pop.addEventListener('click', e => { if (e.target.closest('[data-refresh]')) ballQuota('manual'); });
+  ball.pop.addEventListener('click', e => {
+    if (e.target.closest('[data-refresh]')) return ballQuota('manual');
+    if (e.target.closest('[data-cx-toggle]')) {
+      codexAcc.ballOpen = !codexAcc.ballOpen;
+      codexAcc.pendingStop = null;
+      codexAcc.blockError = '';
+      drawBallPop();
+      if (codexAcc.ballOpen) loadCodexAccounts();
+      return;
+    }
+    const sw = e.target.closest('[data-cx-switch]');
+    if (sw && !sw.disabled) return switchCodexAccount(sw.dataset.cxSwitch, false);
+    if (e.target.closest('[data-cx-confirm-stop]') && codexAcc.pendingStop) return switchCodexAccount(codexAcc.pendingStop.id, true);
+    if (e.target.closest('[data-cx-cancel-stop]')) { codexAcc.pendingStop = null; drawBallPop(); return; }
+    if (e.target.closest('[data-cx-save-cur]')) return saveCurrentCodexAccount();
+    if (e.target.closest('[data-cx-manage]')) { ball.pop.hidden = true; openSettings('codex'); return; }
+  });
   addEventListener('keydown', e => { if (e.key === 'Escape') ball.pop.hidden = true; });
   addEventListener('resize', ballHome);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) ballPing(); });
@@ -3295,13 +3979,15 @@ function setBall(on) {
   ball.el.hidden = !on; ball.pop.hidden = true; $('#set-ball').checked = on;
   clearInterval(ball.timer); clearTimeout(ball.fast);
   if (!on) return;
-  ballHome(); ballPing(); ballQuota();
+  ballHome(); ballPing(); ballLoad(); ballQuota();
   // 延迟:10 秒一次(面板开着 2 秒,节能模式 60 秒);额度:每分钟看一眼缓存,节能模式不自动去查
   let n = 0;
   ball.timer = setInterval(() => {
     if (document.hidden) return;
     const gap = !ball.pop.hidden ? 2000 : eco() ? 60000 : 10000;
     if (Date.now() - ball.pingT >= gap - 100) ballPing();
+    // 负载:面板开着 4 秒一次,平时 30 秒(节能模式 2 分钟)
+    if (Date.now() - ball.loadT >= (!ball.pop.hidden ? 4000 : eco() ? 120000 : 30000) - 100) ballLoad();
     if (++n % 30 === 0) ballQuota(eco() ? undefined : 'auto');
   }, 2000);
 }
@@ -3316,13 +4002,58 @@ appearance.connect(() => {
 });
 $('#set-eco').addEventListener('change', e => setEco(e.target.checked));
 $('#set-reset').addEventListener('click', () => { resetLayout(); closeSettings(); });
-function openSettings() {
+function openSettings(focus) {
   $('#settings').hidden = false;
   $('#set-shell-row').hidden = !shell;
   if (shell) $('#set-shell').textContent = `${shell.v} · ${shell.ch}`;
   api('/api/update').then(onUpdate).catch(() => {});
+  renderCodexSettings();
+  loadCodexAccounts();
+  if (focus === 'codex') requestAnimationFrame(() => $('#set-codex-sec')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
 }
-function closeSettings() { $('#settings').hidden = true; }
+function closeSettings() {
+  $('#settings').hidden = true;
+  codexAcc.renaming = '';
+  codexAcc.confirmDelete = '';
+  codexAcc.adding = false;
+}
+$('#set-codex').addEventListener('click', e => {
+  if (e.target.closest('[data-cx-refresh]')) { codexAcc.blockError = ''; return loadCodexAccounts(); }
+  if (e.target.closest('[data-cx-save-cur]')) return saveCurrentCodexAccount();
+  if (e.target.closest('[data-cx-add-toggle]')) { codexAcc.adding = !codexAcc.adding; renderCodexSettings(); return; }
+  if (e.target.closest('[data-cx-add-cancel]')) { codexAcc.adding = false; renderCodexSettings(); return; }
+  if (e.target.closest('[data-cx-login-cancel]')) return cancelCodexLogin();
+  if (e.target.closest('[data-cx-login-retry]')) return startCodexLogin(codexAcc.state?.login?.label || '', true);
+  const cp = e.target.closest('[data-cx-copy-code]');
+  if (cp) return copyPlain(cp.dataset.cxCopyCode, '已复制一次性代码');
+  const sw = e.target.closest('[data-cx-switch]');
+  if (sw && !sw.disabled) return switchCodexAccount(sw.dataset.cxSwitch, false);
+  if (e.target.closest('[data-cx-confirm-stop]') && codexAcc.pendingStop) return switchCodexAccount(codexAcc.pendingStop.id, true);
+  if (e.target.closest('[data-cx-cancel-stop]')) { codexAcc.pendingStop = null; renderCodexSettings(); return; }
+  const ren = e.target.closest('[data-cx-ren]');
+  if (ren) { codexAcc.renaming = ren.dataset.cxRen; codexAcc.confirmDelete = ''; renderCodexSettings(); return; }
+  if (e.target.closest('[data-cx-ren-cancel]')) { codexAcc.renaming = ''; renderCodexSettings(); return; }
+  const del = e.target.closest('[data-cx-del]');
+  if (del) { codexAcc.confirmDelete = del.dataset.cxDel; codexAcc.renaming = ''; renderCodexSettings(); return; }
+  if (e.target.closest('[data-cx-del-no]')) { codexAcc.confirmDelete = ''; renderCodexSettings(); return; }
+  const delOk = e.target.closest('[data-cx-del-ok]');
+  if (delOk) return deleteCodexAccount(delOk.dataset.cxDelOk);
+});
+$('#set-codex').addEventListener('submit', e => {
+  e.preventDefault();
+  if (e.target.id === 'cx-add-form') return startCodexLogin($('#cx-add-label')?.value || '', false);
+  const id = e.target.dataset.cxRenForm;
+  if (id) return renameCodexAccount(id, e.target.querySelector('input')?.value || '');
+});
+$('#set-codex').addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (codexAcc.renaming || codexAcc.adding) {
+    e.stopPropagation();
+    codexAcc.renaming = '';
+    codexAcc.adding = false;
+    renderCodexSettings();
+  }
+});
 $('#settings-btn').addEventListener('click', openSettings);
 $('#set-close').addEventListener('click', closeSettings);
 $('#settings').addEventListener('click', e => { if (e.target.id === 'settings') closeSettings(); });
@@ -3393,6 +4124,858 @@ $('#set-channel').addEventListener('click', async e => {
   $('#set-check').click();
 });
 $('#set-auto').addEventListener('change', async e => onUpdate(await post('/api/update/settings', { auto: e.target.checked }).catch(() => null)));
+// ---------- 通用引用（正文 / 侧栏 / 文件预览 / 改动 diff）+ Codex 原生侧栏讨论 ----------
+const mainQuotes = new Map();  // sid -> Quote[]
+const sideChat = {
+  parentSid: null,
+  sides: [],
+  activeId: null,
+  lastByParent: new Map(),  // parentSid -> sideId
+  detail: null,
+  loading: false,
+  creating: false,
+  createTurnN: null,
+  createTurnId: null,
+  renaming: false,
+  confirmDelete: false,
+  sending: false,
+  quotesBySide: new Map(),  // sideId -> Quote[]
+  drafts: new Map(),        // sideId -> string
+  autoBringConclusion: null,
+  fetchTimer: 0,
+};
+
+function targetSessionInfo() {
+  if (state.data && !$('#view').matches('.file, .stars, .summary') && !state.data.meta?.fork) {
+    return {
+      sid: state.data.meta.id,
+      cli: state.data.meta.cli || 'claude',
+      cwd: state.data.meta.cwd || '',
+      title: state.data.meta.title || '',
+      pending: !!state.data.pending,
+      onSessionView: true,
+    };
+  }
+  const sid = state.lastSid;
+  if (!sid) return null;
+  const s = state.sessions.find(x => x.id === sid);
+  return {
+    sid,
+    cli: s ? sessCli(s) : 'claude',
+    cwd: s?.cwd || fs.lastCwd || '',
+    title: s?.title || sid.slice(0, 8),
+    pending: !s?.questions,
+    onSessionView: false,
+  };
+}
+
+function shortRelPath(path, cwd) {
+  if (!path) return '';
+  if (cwd && path.startsWith(cwd.replace(/\/$/, '') + '/')) return path.slice(cwd.replace(/\/$/, '').length + 1);
+  return path.split('/').slice(-2).join('/');
+}
+
+function codeLineRange(srcPre, range) {
+  try {
+    const r1 = document.createRange();
+    r1.setStart(srcPre, 0);
+    r1.setEnd(range.startContainer, range.startOffset);
+    const startLine = r1.toString().split('\n').length;
+    const r2 = document.createRange();
+    r2.setStart(srcPre, 0);
+    r2.setEnd(range.endContainer, range.endOffset);
+    const endText = r2.toString();
+    let endLine = endText.split('\n').length;
+    if (endText.endsWith('\n') && endLine > startLine) endLine--;
+    return startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+  } catch {
+    return '';
+  }
+}
+
+function extractSelection() {
+  const sel = getSelection();
+  if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const elOf = n => n.nodeType === 1 ? n : n.parentElement;
+  const anc = elOf(range.commonAncestorContainer);
+  if (!anc) return null;
+  const rect = range.getBoundingClientRect();
+  if (!rect || (!rect.width && !rect.height)) return null;
+
+  const art = $('#article'), sideEl = $('#side-msgs'), diffEl = $('#change-diff');
+  const tgt = targetSessionInfo();
+
+  if (sideEl && sideEl.contains(anc)) {
+    const box = rangeToBox(range);
+    const text = toMD(box).replace(/\n{3,}/g, '\n\n').trim() || sel.toString().trim();
+    if (!text) return null;
+    const stitle = sideChat.detail?.title || '侧栏讨论';
+    return { id: Math.random().toString(36).slice(2, 10), source: 'side', label: `侧栏 · ${stitle}`, text, rect, fromSide: true };
+  }
+
+  if (diffEl && !diffEl.hidden && diffEl.contains(anc)) {
+    const raw = sel.toString().replace(/^\n+|\n+$/g, '');
+    if (!raw.trim()) return null;
+    const head = diffEl.querySelector('strong')?.textContent?.trim() || '工作区改动';
+    const text = '```diff\n' + raw + '\n```';
+    return { id: Math.random().toString(36).slice(2, 10), source: 'diff', label: `改动 · ${head}`, text, rect, fromSide: false };
+  }
+
+  if (art && art.contains(anc)) {
+    if ($('#view').classList.contains('file')) {
+      const rel = shortRelPath(fs.file || '', tgt?.cwd || fs.lastCwd || '');
+      const srcPre = anc.closest('.code-wrap')?.querySelector('.src');
+      if (srcPre && srcPre.contains(anc)) {
+        const raw = sel.toString().replace(/^\n+|\n+$/g, '');
+        if (!raw.trim()) return null;
+        const lines = codeLineRange(srcPre, range);
+        const ext = (fs.file || '').split('.').pop()?.toLowerCase() || '';
+        const lang = /^[a-z0-9_+-]{1,12}$/.test(ext) ? ext : '';
+        const label = rel + (lines ? `:${lines}` : '');
+        return { id: Math.random().toString(36).slice(2, 10), source: 'file', label, path: fs.file || '', lines,
+          text: '```' + lang + '\n' + raw + '\n```', rect, fromSide: false };
+      }
+      const box = rangeToBox(range);
+      const text = toMD(box).replace(/\n{3,}/g, '\n\n').trim() || sel.toString().trim();
+      if (!text) return null;
+      return { id: Math.random().toString(36).slice(2, 10), source: 'file', label: rel || '文件', path: fs.file || '', text, rect, fromSide: false };
+    }
+
+    const box = rangeToBox(range);
+    const text = toMD(box).replace(/\n{3,}/g, '\n\n').trim() || sel.toString().trim();
+    if (!text) return null;
+    const turnEl = anc.closest('.turn[id^="t"]') || elOf(range.startContainer)?.closest('.turn[id^="t"]');
+    const turnN = turnEl ? +turnEl.id.slice(1) : null;
+    const turnObj = turnN && state.data?.turns ? state.data.turns.find(t => t.n === turnN) : null;
+    const inQ = anc.closest('.q');
+    const inA = anc.closest('.a');
+    const role = inQ ? (inQ.classList.contains('follow') ? '追问' : '问') : inA ? '答' : '';
+    const label = turnN ? `#${turnN}${role ? ' ' + role : ''}` : (state.tab === 'note' ? '整理版' : '对话');
+    return {
+      id: Math.random().toString(36).slice(2, 10),
+      source: 'turn',
+      label,
+      text,
+      turn_n: turnN || undefined,
+      turn_id: turnObj?.turn_id || undefined,
+      rect,
+      fromSide: false,
+    };
+  }
+  return null;
+}
+
+function quoteCapabilities(q) {
+  const tgt = targetSessionInfo();
+  const isCodex = tgt?.cli === 'codex' && !tgt.pending;
+  const hasActiveSide = isCodex && sideChat.parentSid === tgt.sid && !!sideChat.activeId;
+  return {
+    canMain: !!tgt,
+    canSideNew: isCodex && !q.fromSide,
+    canSideAdd: hasActiveSide,
+  };
+}
+
+function formatQuotesPrompt(quotes, text) {
+  const blocks = (quotes || []).map(q => {
+    const body = String(q.text || '').trim().split('\n').map(ln => ln ? '> ' + ln : '>').join('\n');
+    return `> [引用 ${q.label}]\n${body}`;
+  });
+  const msg = String(text || '').trim();
+  if (blocks.length && msg) return blocks.join('\n\n') + '\n\n' + msg;
+  if (blocks.length) return blocks.join('\n\n');
+  return msg;
+}
+
+function quoteChipSnippet(text) {
+  return String(text || '').replace(/```[\w+-]*\n?/g, '').replace(/\s+/g, ' ').trim().slice(0, 72);
+}
+
+function renderQuoteBar(el, list, kind) {
+  if (!el) return;
+  if (!list || !list.length) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  el.innerHTML = list.map(q =>
+    `<span class="qchip" title="${esc(q.text.slice(0, 500))}">` +
+    `<span class="qchip-tag">❝ ${esc(q.label)}</span>` +
+    `<span class="qchip-txt">${esc(quoteChipSnippet(q.text))}</span>` +
+    `<button type="button" class="qchip-x" data-q-rm="${esc(q.id)}" data-q-kind="${kind}" title="移除这条引用">✕</button></span>`
+  ).join('');
+}
+
+function renderMainQuotes() {
+  const sid = state.data?.meta?.id;
+  const list = sid ? (mainQuotes.get(sid) || []) : [];
+  renderQuoteBar($('#cm-quotes'), list, 'main');
+}
+
+function renderSideQuotes() {
+  const key = sideChat.activeId;
+  const list = key ? (sideChat.quotesBySide.get(key) || []) : [];
+  renderQuoteBar($('#side-quotes'), list, 'side');
+}
+
+function addMainQuote(q, { focus = true, silent = false } = {}) {
+  const tgt = targetSessionInfo();
+  if (!tgt) return toast('请先打开一个会话');
+  const list = mainQuotes.get(tgt.sid) || [];
+  if (!list.some(x => x.label === q.label && x.text === q.text)) {
+    list.push({ id: q.id || Math.random().toString(36).slice(2, 10), source: q.source || 'chat', label: q.label, text: q.text, turn_n: q.turn_n, path: q.path, lines: q.lines });
+    mainQuotes.set(tgt.sid, list);
+  }
+  if (tgt.onSessionView) {
+    renderMainQuotes();
+    if (focus && !cmText.disabled) cmText.focus();
+    if (!silent) toast(`已引用「${q.label}」到主对话`);
+  } else {
+    if (!silent) toast(`已引用到「${tgt.title}」（共 ${list.length} 条引用）`, 2400);
+  }
+}
+
+function addSideQuote(q) {
+  const tgt = targetSessionInfo();
+  if (!tgt || tgt.cli !== 'codex') return toast('侧栏讨论仅支持 Codex 会话');
+  if (!sideChat.activeId || sideChat.parentSid !== tgt.sid) return openSideWithQuote(q);
+  const list = sideChat.quotesBySide.get(sideChat.activeId) || [];
+  if (!list.some(x => x.label === q.label && x.text === q.text)) {
+    list.push({ id: q.id || Math.random().toString(36).slice(2, 10), source: q.source || 'chat', label: q.label, text: q.text, turn_n: q.turn_n, path: q.path, lines: q.lines });
+    sideChat.quotesBySide.set(sideChat.activeId, list);
+  }
+  if (!panelShown('side')) showPanel('side');
+  renderSideQuotes();
+  $('#side-text')?.focus();
+  toast(`已引用「${q.label}」到当前侧栏`);
+}
+
+$('#cm-quotes').addEventListener('click', e => {
+  const x = e.target.closest('[data-q-rm]');
+  if (!x || !state.data) return;
+  const sid = state.data.meta.id;
+  const list = (mainQuotes.get(sid) || []).filter(q => q.id !== x.dataset.qRm);
+  if (list.length) mainQuotes.set(sid, list); else mainQuotes.delete(sid);
+  renderMainQuotes();
+});
+
+$('#side-quotes').addEventListener('click', e => {
+  const x = e.target.closest('[data-q-rm]');
+  if (!x || !sideChat.activeId) return;
+  const list = (sideChat.quotesBySide.get(sideChat.activeId) || []).filter(q => q.id !== x.dataset.qRm);
+  if (list.length) sideChat.quotesBySide.set(sideChat.activeId, list); else sideChat.quotesBySide.delete(sideChat.activeId);
+  renderSideQuotes();
+});
+
+// 划词浮动工具条 (#sel-pop)
+const selPop = { el: $('#sel-pop'), cur: null, timer: 0 };
+function hideSelPop() {
+  clearTimeout(selPop.timer);
+  selPop.cur = null;
+  if (selPop.el) selPop.el.hidden = true;
+}
+function showSelPop() {
+  if (!cmenu.hidden) return hideSelPop();
+  const q = extractSelection();
+  if (!q) return hideSelPop();
+  selPop.cur = q;
+  const caps = quoteCapabilities(q);
+  const btns = [];
+  if (caps.canMain) btns.push(`<button type="button" data-sp="main"${q.fromSide ? ' class="pri"' : ''}>❝ ${q.fromSide ? '引用回主对话' : '引用到主对话'}</button>`);
+  if (caps.canSideNew) btns.push(`<button type="button" class="pri" data-sp="side-new">⑂ 侧栏讨论</button>`);
+  if (caps.canSideAdd) btns.push(`<button type="button" data-sp="side-add">❝ 引用到侧栏</button>`);
+  btns.push('<span class="sp-sep"></span><button type="button" data-sp="copy">复制 MD</button>');
+  selPop.el.innerHTML = btns.join('');
+  selPop.el.hidden = false;
+  const pw = selPop.el.offsetWidth || 220, ph = selPop.el.offsetHeight || 34;
+  const x = Math.max(8, Math.min(innerWidth - pw - 8, q.rect.left + q.rect.width / 2 - pw / 2));
+  const topSpace = q.rect.top - ph - 8;
+  const y = topSpace > 8 ? topSpace : Math.min(innerHeight - ph - 8, q.rect.bottom + 8);
+  selPop.el.style.left = x + 'px';
+  selPop.el.style.top = y + 'px';
+}
+function scheduleSelPop() {
+  clearTimeout(selPop.timer);
+  selPop.timer = setTimeout(showSelPop, 25);
+}
+document.addEventListener('mouseup', e => {
+  if (selPop.el.contains(e.target) || cmenu.contains(e.target)) return;
+  if ($('#article')?.contains(e.target) || $('#side-msgs')?.contains(e.target) || $('#change-diff')?.contains(e.target)) scheduleSelPop();
+  else hideSelPop();
+});
+document.addEventListener('keyup', e => {
+  if (e.shiftKey && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) scheduleSelPop();
+});
+document.addEventListener('mousedown', e => {
+  if (!selPop.el.contains(e.target)) hideSelPop();
+});
+selPop.el.addEventListener('mousedown', e => e.preventDefault());
+selPop.el.addEventListener('click', e => {
+  const b = e.target.closest('[data-sp]');
+  const q = selPop.cur;
+  if (!b || !q) return;
+  const act = b.dataset.sp;
+  hideSelPop();
+  getSelection()?.removeAllRanges();
+  if (act === 'main') addMainQuote(q);
+  else if (act === 'side-new') openSideWithQuote(q);
+  else if (act === 'side-add') addSideQuote(q);
+  else if (act === 'copy') copyData({ 'text/plain': q.text }, 'Markdown');
+});
+
+// 正文每轮标题栏上的「引用 / 侧栏讨论」按钮
+$('#article').addEventListener('click', e => {
+  const qb = e.target.closest('[data-q-turn]');
+  if (qb && state.data) {
+    const n = +qb.dataset.qTurn, part = qb.dataset.qPart;
+    const t = state.data.turns.find(x => x.n === n);
+    if (!t) return;
+    const text = part === 'q' ? (t.q || '').trim() : (t.texts?.at(-1) || t.texts?.join('\n\n') || '').trim();
+    if (!text) return toast('这一段还没有文字可引用');
+    addMainQuote({ source: 'turn', label: `#${n} ${part === 'q' ? '问' : '答'}`, text, turn_n: n, turn_id: t.turn_id });
+    return;
+  }
+  const sb = e.target.closest('[data-side-turn]');
+  if (sb && state.data) {
+    const n = +sb.dataset.sideTurn;
+    const t = state.data.turns.find(x => x.n === n);
+    if (!t) return;
+    openSideAtTurn(n, t.turn_id, (t.q || '').trim().slice(0, 36));
+  }
+});
+
+// ---------- Codex 原生侧栏讨论面板 ----------
+const sideTextEl = $('#side-text');
+function sideAutosize() {
+  if (!sideTextEl) return;
+  sideTextEl.style.height = 'auto';
+  sideTextEl.style.height = Math.min(160, sideTextEl.scrollHeight) + 'px';
+}
+sideTextEl?.addEventListener('input', () => {
+  sideAutosize();
+  if (sideChat.activeId) sideChat.drafts.set(sideChat.activeId, sideTextEl.value);
+});
+
+function updateSideIndicators() {
+  const isCodex = state.data?.meta?.cli === 'codex' && !state.data?.meta?.fork && !$('#view').matches('.file, .stars, .summary');
+  const btn = $('#open-side');
+  const cnt = isCodex && sideChat.parentSid === state.data.meta.id ? sideChat.sides.length : 0;
+  if (btn) {
+    btn.hidden = !isCodex || !!state.data?.pending;
+    btn.textContent = cnt ? `⑂ 侧栏讨论 (${cnt})` : '⑂ 侧栏讨论';
+  }
+  const badge = $('#side-count');
+  if (badge) badge.textContent = cnt ? (cnt > 99 ? '99+' : String(cnt)) : '';
+}
+
+function syncSideModels() {
+  const mSel = $('#side-model'), eSel = $('#side-effort');
+  if (!mSel || !eSel) return;
+  const models = (sg.info && sg.info.cli === 'codex' && sg.info.models?.length) ? sg.info.models : [];
+  const curModelVal = sideChat.detail?.model || '';
+  const curEffortVal = sideChat.detail?.effort || '';
+  mSel.innerHTML = `<option value="">跟随主会话模型</option>` + models.map(m =>
+    `<option value="${esc(m.id)}"${m.id === curModelVal ? ' selected' : ''}>${esc(m.label || m.id)}</option>`).join('');
+  const picked = models.find(m => m.id === (mSel.value || sg.info?.model)) || models[0];
+  const efforts = picked?.efforts?.length ? picked.efforts : ['low', 'medium', 'high', 'xhigh'];
+  eSel.innerHTML = `<option value="">默认强度</option>` + efforts.map(ef =>
+    `<option value="${esc(ef)}"${ef === curEffortVal ? ' selected' : ''}>${esc(ef)}</option>`).join('');
+}
+$('#side-model')?.addEventListener('change', syncSideModels);
+
+function syncSideForSession() {
+  const isCodex = state.data?.meta?.cli === 'codex' && !state.data?.meta?.fork && !$('#view').matches('.file, .stars, .summary');
+  const sid = isCodex && !state.data.pending ? state.data.meta.id : null;
+  if (sid !== sideChat.parentSid) {
+    sideChat.parentSid = sid;
+    sideChat.sides = [];
+    sideChat.activeId = sid ? (sideChat.lastByParent.get(sid) || null) : null;
+    sideChat.detail = null;
+    sideChat.creating = false;
+    sideChat.renaming = false;
+    sideChat.confirmDelete = false;
+    if (sid) loadSides(sid, sideChat.activeId);
+    else renderSidePanel();
+  }
+  updateSideIndicators();
+}
+
+function onSideShown() {
+  if (sideChat.parentSid) loadSides(sideChat.parentSid, sideChat.activeId);
+  else renderSidePanel();
+  syncSideModels();
+}
+
+async function loadSides(parentSid, wantSideId = null) {
+  if (!parentSid) return;
+  sideChat.loading = true;
+  if (panelShown('side')) renderSidePanel();
+  const q = new URLSearchParams({ parent: parentSid });
+  if (wantSideId) q.set('side', wantSideId);
+  const r = await api('/api/codex/sides?' + q).catch(() => null);
+  if (parentSid !== sideChat.parentSid) return;
+  sideChat.loading = false;
+  if (r && !r.error) {
+    sideChat.sides = r.sides || [];
+    const pick = r.side?.id || (sideChat.sides.some(x => x.id === sideChat.activeId) ? sideChat.activeId : sideChat.sides[0]?.id) || null;
+    sideChat.activeId = pick;
+    if (pick) sideChat.lastByParent.set(parentSid, pick);
+    sideChat.detail = r.side && r.side.id === pick ? r.side : (pick ? await api(`/api/codex/sides/${pick}`).catch(() => null) : null);
+    if (sideChat.activeId && sideTextEl) {
+      sideTextEl.value = sideChat.drafts.get(sideChat.activeId) || '';
+      sideAutosize();
+    }
+  }
+  updateSideIndicators();
+  renderSidePanel();
+  syncSideModels();
+}
+
+async function refreshActiveSide(sideId) {
+  if (!sideId || sideId !== sideChat.activeId) return;
+  const r = await api(`/api/codex/sides/${sideId}`).catch(() => null);
+  if (!r || r.error || sideId !== sideChat.activeId) return;
+  const msgsEl = $('#side-msgs');
+  const nearBottom = !msgsEl || msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 64;
+  sideChat.detail = r;
+  const idx = sideChat.sides.findIndex(x => x.id === r.id);
+  if (idx >= 0) sideChat.sides[idx] = { ...sideChat.sides[idx], ...r };
+  renderSidePanel();
+  if (nearBottom && msgsEl) msgsEl.scrollTop = msgsEl.scrollHeight;
+
+  if (sideChat.autoBringConclusion === sideId && !r.running) {
+    sideChat.autoBringConclusion = null;
+    const concl = [...(r.messages || [])].reverse().find(m => m.role === 'assistant' && m.is_conclusion && m.status === 'done' && m.text);
+    if (concl) {
+      addMainQuote({ source: 'side', label: `侧栏结论 · ${r.title}`, text: concl.text }, { focus: true, silent: true });
+      toast('已生成侧栏结论并引用到主对话输入框', 3200);
+    }
+  }
+}
+
+function onCodexSideEvent(ev) {
+  if (!ev || ev.parent_sid !== sideChat.parentSid) return;
+  if (['created', 'deleted', 'renamed', 'promoted'].includes(ev.kind)) {
+    loadSides(sideChat.parentSid, ev.kind === 'deleted' && ev.side_id === sideChat.activeId ? null : sideChat.activeId);
+    loadSessions();
+    return;
+  }
+  if (ev.side_id === sideChat.activeId) {
+    clearTimeout(sideChat.fetchTimer);
+    const delay = ev.kind === 'delta' ? 80 : 0;
+    sideChat.fetchTimer = setTimeout(() => refreshActiveSide(ev.side_id), delay);
+  } else if (ev.kind === 'done' || ev.kind === 'started') {
+    loadSides(sideChat.parentSid, sideChat.activeId);
+  }
+}
+
+async function openSideAtTurn(turnN = null, turnId = null, title = '') {
+  const tgt = targetSessionInfo();
+  if (!tgt || tgt.cli !== 'codex') return toast('原生侧栏讨论仅支持 Codex 会话');
+  if (tgt.pending) return toast('主会话还没发出第一条消息，先发一轮后再开侧栏讨论');
+  if (!panelShown('side')) showPanel('side');
+  sideChat.parentSid = tgt.sid;
+  sideChat.creating = false;
+  toast('正在原生分叉主会话上下文…', 1800);
+  const r = await post('/api/codex/sides', {
+    parent_sid: tgt.sid,
+    turn_n: turnN,
+    turn_id: turnId,
+    title: title || (turnN ? `从 #${turnN} 深入讨论` : ''),
+    cwd: tgt.cwd,
+  }).catch(() => ({ error: '网络错误' }));
+  if (r.error) return toast('开启侧栏失败：' + r.error, 4500);
+  sideChat.sides = r.sides || [];
+  sideChat.activeId = r.side.id;
+  sideChat.lastByParent.set(tgt.sid, r.side.id);
+  sideChat.detail = r.side;
+  if (sideTextEl) { sideTextEl.value = ''; sideAutosize(); }
+  updateSideIndicators();
+  renderSidePanel();
+  syncSideModels();
+  sideTextEl?.focus();
+}
+
+async function openSideWithQuote(q) {
+  const tgt = targetSessionInfo();
+  if (!tgt || tgt.cli !== 'codex') return toast('原生侧栏讨论仅支持 Codex 会话');
+  if (tgt.pending) return toast('主会话还没发出第一条消息，先发一轮后再开侧栏讨论');
+  if (!panelShown('side')) showPanel('side');
+  sideChat.parentSid = tgt.sid;
+  sideChat.creating = false;
+  const snippetTitle = quoteChipSnippet(q.text).slice(0, 28);
+  toast('正在从该轮原生分叉开启侧栏讨论…', 1800);
+  const r = await post('/api/codex/sides', {
+    parent_sid: tgt.sid,
+    turn_n: q.turn_n ?? null,
+    turn_id: q.turn_id ?? null,
+    title: snippetTitle || `讨论 ${q.label}`,
+    topic: `围绕引用内容（${q.label}）展开讨论并收敛结论`,
+    cwd: tgt.cwd,
+  }).catch(() => ({ error: '网络错误' }));
+  if (r.error) return toast('开启侧栏失败：' + r.error, 4500);
+  sideChat.sides = r.sides || [];
+  sideChat.activeId = r.side.id;
+  sideChat.lastByParent.set(tgt.sid, r.side.id);
+  sideChat.detail = r.side;
+  sideChat.quotesBySide.set(r.side.id, [{ id: q.id || Math.random().toString(36).slice(2, 10), source: q.source || 'turn', label: q.label, text: q.text, turn_n: q.turn_n, path: q.path, lines: q.lines }]);
+  if (sideTextEl) { sideTextEl.value = ''; sideAutosize(); }
+  updateSideIndicators();
+  renderSidePanel();
+  syncSideModels();
+  sideTextEl?.focus();
+}
+
+async function sendSideMessage(mode = 'send') {
+  const sideId = sideChat.activeId;
+  if (!sideId || sideChat.sending) return;
+  const text = (sideTextEl?.value || '').trim();
+  const quotes = sideChat.quotesBySide.get(sideId) || [];
+  if (!text && !quotes.length) return;
+  const isRunning = !!sideChat.detail?.running;
+  const sendMode = isRunning ? 'steer' : mode;
+  sideChat.sending = true;
+  renderSidePanel();
+  const body = { text, quotes, mode: sendMode };
+  const mv = $('#side-model')?.value;
+  const ev = $('#side-effort')?.value;
+  if (mv !== undefined) body.model = mv || null;
+  if (ev !== undefined) body.effort = ev || null;
+  const r = await post(`/api/codex/sides/${sideId}/send`, body).catch(() => ({ error: '网络错误' }));
+  sideChat.sending = false;
+  if (r.error) {
+    toast('发送失败：' + r.error, 4000);
+    renderSidePanel();
+    return;
+  }
+  sideChat.quotesBySide.delete(sideId);
+  sideChat.drafts.delete(sideId);
+  if (sideTextEl) { sideTextEl.value = ''; sideAutosize(); }
+  if (r.sides) sideChat.sides = r.sides;
+  if (r.side) sideChat.detail = r.side;
+  renderSidePanel();
+  const msgsEl = $('#side-msgs');
+  if (msgsEl) msgsEl.scrollTop = msgsEl.scrollHeight;
+}
+
+async function triggerSideConclusion() {
+  const sideId = sideChat.activeId;
+  const d = sideChat.detail;
+  if (!sideId || !d) return;
+  if (d.running) return toast('等当前回答完成后再总结结论');
+  if (!d.messages?.length) return toast('先在侧栏讨论一轮，再总结结论');
+  // 如果最新一条助手回答已经是总结好的结论，直接带回主对话
+  const lastMsg = d.messages.at(-1);
+  if (lastMsg?.role === 'assistant' && lastMsg.is_conclusion && lastMsg.status === 'done' && lastMsg.text) {
+    addMainQuote({ source: 'side', label: `侧栏结论 · ${d.title}`, text: lastMsg.text }, { focus: true });
+    return;
+  }
+  sideChat.autoBringConclusion = sideId;
+  const r = await post(`/api/codex/sides/${sideId}/conclude`, {}).catch(() => ({ error: '网络错误' }));
+  if (r.error) {
+    sideChat.autoBringConclusion = null;
+    return toast(r.error, 4000);
+  }
+  if (r.sides) sideChat.sides = r.sides;
+  if (r.side) sideChat.detail = r.side;
+  renderSidePanel();
+  const msgsEl = $('#side-msgs');
+  if (msgsEl) msgsEl.scrollTop = msgsEl.scrollHeight;
+}
+
+function renderSideMsg(m, idx) {
+  if (m.role === 'user') {
+    const qBlocks = (m.quotes || []).map(q =>
+      `<blockquote class="quote-ref"><span class="quote-ref-tag">❝ ${esc(q.label)}</span>${renderMD(q.text)}</blockquote>`
+    ).join('');
+  return `<div class="side-msg user" data-mid="${esc(m.id || idx)}">
+      <div class="side-msg-lab"><b>${m.steered ? '↪ 引导插入' : '你'}</b><span>${fmtTime(m.ts)}</span></div>
+      <div class="md">${qBlocks}${m.text ? renderMD(m.text) : ''}</div>
+    </div>`;
+  }
+  const running = m.status === 'running';
+  const concl = !!m.is_conclusion;
+  const tools = (m.tools || []).length
+    ? `<details class="side-tools"><summary>只读检查 · ${m.tools.length} 次工具调用</summary><ul>${m.tools.map(t =>
+        `<li><code>${esc(t.summary || t.kind)}</code>${t.status === 'running' ? ' · 运行中…' : ''}</li>`).join('')}</ul></details>`
+    : '';
+  const proc = (m.process || []).length
+    ? `<details class="side-tools"><summary>过程文字（${m.process.length} 段）</summary>${m.process.map(x => `<div class="md">${renderMD(x)}</div>`).join('')}</details>`
+    : '';
+  const reason = (m.reasoning || []).length
+    ? `<details class="side-tools"><summary>思考过程（${m.reasoning.length} 段）</summary>${m.reasoning.map(x => `<div class="md">${renderMD(x)}</div>`).join('')}</details>`
+    : '';
+  const foot = !running && m.text
+    ? `<div class="side-msg-foot">
+        <button type="button" class="${concl ? 'btn-primary' : ''}" data-side-to-main="${idx}">❝ ${concl ? '引用此结论回主对话' : '引用回主对话'}</button>
+        <button type="button" class="link" data-side-copy="${idx}">复制 MD</button>
+      </div>`
+    : '';
+  return `<div class="side-msg assistant${concl ? ' concl' : ''}" data-mid="${esc(m.id || idx)}">
+    <div class="side-msg-lab">
+      <b>${concl ? '✦ 讨论结论' : 'Codex 侧栏'}</b>
+      ${running ? '<span class="dot live"></span><span>思考与只读核查中…</span>' : m.status === 'interrupted' ? '<span class="badge">已中断</span>' : ''}
+      <span class="sp"></span><span>${fmtTime(m.ts)}</span>
+    </div>
+    ${tools}${proc}${reason}
+    ${m.text ? `<div class="md">${renderMD(m.text)}</div>` : (running ? '<div class="pending">回答生成中…</div>' : '')}
+    ${m.error ? `<div class="side-err">${esc(m.error)}</div>` : ''}
+    ${foot}
+  </div>`;
+}
+
+function renderSidePanel() {
+  const bar = $('#side-bar'), head = $('#side-head'), createEl = $('#side-create'), msgsEl = $('#side-msgs'), comp = $('#side-composer');
+  if (!bar || !msgsEl) return;
+  const psid = sideChat.parentSid;
+
+  if (!psid) {
+    bar.innerHTML = '';
+    head.hidden = true; createEl.hidden = true; comp.hidden = true;
+    msgsEl.innerHTML = `<div class="side-empty">
+      <b>Codex 原生侧栏讨论</b><br>
+      打开任意已有对话记录的 <b>Codex</b> 会话后，可从任意轮次原生 <code>thread/fork</code> 开启只读侧栏，围绕单一子主题深入讨论并把结论一键带回主对话。<br><br>
+      <span class="bp-sub">提示：划词「❝ 引用到主对话」对所有会话、文件预览与改动 diff 均已可用。</span>
+    </div>`;
+    return;
+  }
+
+  // 顶部多主题标签条
+  bar.innerHTML = sideChat.sides.map(s =>
+    `<button type="button" class="side-tab${s.id === sideChat.activeId ? ' on' : ''}" data-side-pick="${esc(s.id)}" title="${esc(s.title)}">
+      ${s.running ? '<span class="dot live"></span>' : ''}<span class="st-t">${esc(s.title)}</span>
+      ${s.parent_turn_n ? `<span class="st-a">#${s.parent_turn_n}</span>` : ''}
+    </button>`).join('') +
+    `<button type="button" class="side-new-btn" data-side-new>+ 新建讨论</button>`;
+
+  if (sideChat.creating) {
+    const turns = (state.data?.meta?.id === psid ? state.data.turns : []) || [];
+    const opts = `<option value="">当前最新状态</option>` + turns.filter(t => t.kind === 'question').map(t =>
+      `<option value="${t.n}" data-tid="${esc(t.turn_id || '')}"${sideChat.createTurnN === t.n ? ' selected' : ''}>#${t.n} · ${esc((t.q || '').slice(0, 26))}</option>`
+    ).join('');
+    createEl.hidden = false;
+    createEl.innerHTML = `<form id="side-create-form">
+      <div class="sc-row"><input type="text" id="sc-title" maxlength="60" placeholder="讨论主题（可选，如：缓存失效边界 / 方案对比）"></div>
+      <div class="sc-row">
+        <select id="sc-anchor" title="选择从主会话的哪一轮上下文分叉">${opts}</select>
+        <button type="submit" class="btn-primary">原生分叉并开启</button>
+        <button type="button" data-sc-cancel>取消</button>
+      </div>
+    </form>`;
+    requestAnimationFrame(() => $('#sc-title')?.focus());
+  } else {
+    createEl.hidden = true;
+    createEl.innerHTML = '';
+  }
+
+  const d = sideChat.detail;
+  if (!d) {
+    head.hidden = true; comp.hidden = true;
+    msgsEl.innerHTML = `<div class="side-empty">
+      <b>${sideChat.loading ? '正在加载侧栏讨论…' : '这条 Codex 会话还没有侧栏讨论'}</b><br>
+      ${sideChat.loading ? '' : '在主对话中<b>划词 → ⑂ 侧栏讨论</b>，或在某轮点 <b>⑂ 侧栏</b>，即可基于原生 <code>thread/fork</code> 在只读沙箱里聚焦讨论，不干扰主线代码与上下文。'}
+      ${sideChat.loading ? '' : '<div class="se-acts"><button type="button" class="btn-primary" data-side-quick>从当前上下文开一条讨论</button></div>'}
+    </div>`;
+    return;
+  }
+
+  // 头部：主题、分叉锚点、收敛与管理按钮
+  head.hidden = false;
+  if (sideChat.renaming) {
+    head.innerHTML = `<form class="cx-ren" id="side-ren-form">
+      <input type="text" maxlength="60" value="${esc(d.title)}" aria-label="侧栏主题名">
+      <button type="submit" class="btn-primary">保存</button>
+      <button type="button" data-side-ren-no>取消</button>
+    </form>`;
+    requestAnimationFrame(() => { const inp = head.querySelector('input'); inp?.focus(); inp?.select(); });
+  } else {
+    head.innerHTML = `<span class="side-title" data-side-ren title="点击修改主题名">${esc(d.title)}</span>
+      ${d.parent_turn_n ? `<button type="button" class="side-anchor" data-side-jump="${d.parent_turn_n}" title="跳到主会话第 #${d.parent_turn_n} 轮">⑂ #${d.parent_turn_n}</button>` : '<span class="side-anchor">⑂ 最新上下文</span>'}
+      ${d.promoted ? `<a class="badge" href="#/s/${esc(d.id)}" title="已提升为独立会话，点击打开">已提升 ›</a>` : ''}
+      <span class="side-head-acts">
+        ${!d.promoted ? `<button type="button" data-side-promote title="提升为独立 Codex 会话（出现在左侧主列表，可切换完整读写）">提升为主会话</button>` : ''}
+        ${sideChat.confirmDelete
+          ? `<button type="button" class="danger" data-side-del-ok>确认删除</button><button type="button" data-side-del-no>取消</button>`
+          : `<button type="button" data-side-del title="删除这条侧栏讨论">删除</button>`}
+      </span>
+      ${d.topic ? `<div class="side-topic">主题聚焦：${esc(d.topic)}</div>` : ''}`;
+  }
+
+  // 消息流（流式更新时仅局部替换变化中的最后一条，保住前面消息的选区和折叠状态）
+  const prevCwd = mdCwd;
+  mdCwd = d.cwd || state.data?.meta?.cwd || mdCwd;
+  if (d.messages?.length) {
+    const existing = msgsEl.dataset.sideId === d.id ? [...msgsEl.querySelectorAll(':scope > .side-msg')] : [];
+    if (existing.length === d.messages.length && existing.every((el, i) => el.dataset.mid === String(d.messages[i].id || i))) {
+      const lastIdx = d.messages.length - 1;
+      const prevEl = existing[lastIdx];
+      const openStates = [...prevEl.querySelectorAll('details.side-tools')].map(el => el.open);
+      const html = renderSideMsg(d.messages[lastIdx], lastIdx);
+      if (prevEl._h !== html) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        const fresh = tpl.content.firstElementChild;
+        fresh._h = html;
+        fresh.querySelectorAll('details.side-tools').forEach((el, k) => { if (openStates[k]) el.open = true; });
+        prevEl.replaceWith(fresh);
+      }
+    } else {
+      msgsEl.dataset.sideId = d.id;
+      msgsEl.innerHTML = d.messages.map((m, i) => renderSideMsg(m, i)).join('');
+      msgsEl.querySelectorAll(':scope > .side-msg').forEach((el, i) => { el._h = el.outerHTML; });
+    }
+  } else {
+    msgsEl.dataset.sideId = d.id;
+    msgsEl.innerHTML = `<div class="side-empty">
+      已原生继承主会话${d.parent_turn_n ? `截至第 <b>#${d.parent_turn_n} 轮</b>的` : '当前的'}完整上下文。<br>
+      <span class="bp-sub">只读沙箱模式：可查文件与跑只读命令，绝不改主会话代码。讨论出结果后点下方「✦ 总结并带回主对话」。</span>
+    </div>`;
+  }
+  mdCwd = prevCwd;
+
+  // 输入区
+  comp.hidden = false;
+  renderSideQuotes();
+  const running = !!d.running;
+  $('#side-stop').hidden = !running;
+  const sendBtn = $('#side-send');
+  sendBtn.disabled = sideChat.sending;
+  sendBtn.textContent = sideChat.sending ? '发送中…' : (running ? '引导' : '发送');
+  sendBtn.title = running ? '插进当前侧栏回答（原生 turn/steer）' : '发送消息';
+  $('#side-conclude-btn').disabled = running || !d.messages?.length;
+  $('#side-status').textContent = running ? '回答中…' : '';
+}
+
+$('#open-side')?.addEventListener('click', () => {
+  if (!panelShown('side')) showPanel('side');
+  else if (!sideChat.sides.length) openSideAtTurn();
+  else showPanel('side', true);
+});
+
+$('#side-bar')?.addEventListener('click', e => {
+  const pick = e.target.closest('[data-side-pick]');
+  if (pick) {
+    const id = pick.dataset.sidePick;
+    if (id === sideChat.activeId) return;
+    sideChat.activeId = id;
+    sideChat.creating = false; sideChat.renaming = false; sideChat.confirmDelete = false;
+    if (sideChat.parentSid) sideChat.lastByParent.set(sideChat.parentSid, id);
+    loadSides(sideChat.parentSid, id);
+    return;
+  }
+  if (e.target.closest('[data-side-new]')) {
+    sideChat.creating = !sideChat.creating;
+    sideChat.createTurnN = null; sideChat.createTurnId = null;
+    renderSidePanel();
+  }
+});
+
+$('#side-create')?.addEventListener('click', e => {
+  if (e.target.closest('[data-sc-cancel]')) { sideChat.creating = false; renderSidePanel(); }
+});
+$('#side-create')?.addEventListener('submit', e => {
+  e.preventDefault();
+  const title = $('#sc-title')?.value?.trim() || '';
+  const sel = $('#sc-anchor');
+  const opt = sel?.selectedOptions?.[0];
+  const turnN = sel?.value ? +sel.value : null;
+  const turnId = opt?.dataset?.tid || null;
+  openSideAtTurn(turnN, turnId, title);
+});
+
+$('#side-head')?.addEventListener('click', async e => {
+  const d = sideChat.detail;
+  if (!d) return;
+  if (e.target.closest('[data-side-ren]')) { sideChat.renaming = true; sideChat.confirmDelete = false; renderSidePanel(); return; }
+  if (e.target.closest('[data-side-ren-no]')) { sideChat.renaming = false; renderSidePanel(); return; }
+  const jmp = e.target.closest('[data-side-jump]');
+  if (jmp) {
+    const n = +jmp.dataset.sideJump;
+    if (state.data?.meta?.id === d.parent_sid) {
+      if (shownTab() !== 'raw') { state.tab = 'raw'; renderSession(); }
+      state.jump = n; jumpToTurn();
+    } else location.hash = `#/s/${d.parent_sid}/${n}`;
+    return;
+  }
+  if (e.target.closest('[data-side-promote]')) {
+    const r = await post(`/api/codex/sides/${d.id}/promote`, {}).catch(() => ({ error: '网络错误' }));
+    if (r.error) return toast('提升失败：' + r.error, 4000);
+    if (r.sides) sideChat.sides = r.sides;
+    if (r.side) sideChat.detail = r.side;
+    renderSidePanel(); loadSessions();
+    toast('已提升为独立 Codex 会话，可在左侧会话列表或点上方「已提升 ›」打开', 3500);
+    return;
+  }
+  if (e.target.closest('[data-side-del]')) { sideChat.confirmDelete = true; sideChat.renaming = false; renderSidePanel(); return; }
+  if (e.target.closest('[data-side-del-no]')) { sideChat.confirmDelete = false; renderSidePanel(); return; }
+  if (e.target.closest('[data-side-del-ok]')) {
+    const r = await post(`/api/codex/sides/${d.id}/delete`, {}).catch(() => ({ error: '网络错误' }));
+    if (r.error) return toast('删除失败：' + r.error, 4000);
+    sideChat.confirmDelete = false;
+    sideChat.quotesBySide.delete(d.id);
+    sideChat.drafts.delete(d.id);
+    sideChat.sides = r.sides || [];
+    sideChat.activeId = sideChat.sides[0]?.id || null;
+    sideChat.detail = sideChat.activeId ? await api(`/api/codex/sides/${sideChat.activeId}`).catch(() => null) : null;
+    updateSideIndicators(); renderSidePanel(); loadSessions();
+    toast('已删除侧栏讨论');
+  }
+});
+$('#side-head')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const d = sideChat.detail;
+  if (!d) return;
+  const title = e.target.querySelector('input')?.value?.trim();
+  if (!title) return toast('主题名不能为空');
+  const r = await post(`/api/codex/sides/${d.id}/rename`, { title }).catch(() => ({ error: '网络错误' }));
+  if (r.error) return toast('修改失败：' + r.error, 3500);
+  sideChat.renaming = false;
+  if (r.sides) sideChat.sides = r.sides;
+  if (r.side) sideChat.detail = r.side;
+  renderSidePanel();
+});
+
+$('#side-msgs')?.addEventListener('click', e => {
+  if (e.target.closest('[data-side-quick]')) return openSideAtTurn();
+  const toMain = e.target.closest('[data-side-to-main]');
+  if (toMain && sideChat.detail) {
+    const m = sideChat.detail.messages?.[+toMain.dataset.sideToMain];
+    if (!m?.text) return;
+    const tag = m.is_conclusion ? `侧栏结论 · ${sideChat.detail.title}` : `侧栏 · ${sideChat.detail.title}`;
+    addMainQuote({ source: 'side', label: tag, text: m.text }, { focus: true });
+    return;
+  }
+  const cp = e.target.closest('[data-side-copy]');
+  if (cp && sideChat.detail) {
+    const m = sideChat.detail.messages?.[+cp.dataset.sideCopy];
+    if (m?.text) copyPlain(m.text, '已复制 Markdown');
+  }
+});
+$('#side-msgs')?.addEventListener('scroll', hideSelPop);
+$('#p-changes .side-pane')?.addEventListener('scroll', hideSelPop);
+
+$('#side-send')?.addEventListener('click', () => sendSideMessage('send'));
+$('#side-stop')?.addEventListener('click', async () => {
+  if (!sideChat.activeId) return;
+  sideChat.autoBringConclusion = null;
+  await post(`/api/codex/sides/${sideChat.activeId}/stop`, {}).catch(() => {});
+  refreshActiveSide(sideChat.activeId);
+});
+$('#side-conclude-btn')?.addEventListener('click', triggerSideConclusion);
+sideTextEl?.addEventListener('keydown', e => {
+  if (!appearance.shouldSend(e)) return;
+  e.preventDefault();
+  sendSideMessage('send');
+});
+
+// 快捷键：Alt+S 或 Ctrl/⌘+Shift+S 开关右侧栏讨论
+document.addEventListener('keydown', e => {
+  if (e.target.closest('.xterm')) return;
+  const hitAltS = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyS';
+  const hitShiftS = (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyS';
+  if (!hitAltS && !hitShiftS) return;
+  e.preventDefault();
+  showPanel('side', true);
+});
+
 // 版本号由推送连接的 hello 带来;更新状态不急,等首屏加载完再查,不和会话列表抢连接
 setTimeout(() => (window.requestIdleCallback || (f => f()))(() => api('/api/update').then(onUpdate).catch(() => {})), 4000);
 setEco(state.eco);
@@ -3405,4 +4988,5 @@ const listReady = loadSessions();
 (location.hash.startsWith('#/t/') ? listReady : Promise.resolve()).then(() => {
   route(); reportFocus();
   if (panelShown('files')) onFilesShown();
+  if (panelShown('side')) onSideShown();
 });

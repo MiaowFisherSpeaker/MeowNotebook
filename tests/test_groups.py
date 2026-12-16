@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp(prefix="ccnb-groups-test-"))
 os.environ["CCNB_GROUPS_DIR"] = str(TMP / "data")
@@ -430,6 +431,53 @@ class T(unittest.TestCase):
     def deep(self, **kw):
         return self.mk(mode="deep", reporter=self.p["agy"], **kw)
 
+    def test_codex_leads_and_dsh_reports_without_claude(self):
+        dsh = next(p for p in G.people() if p["cli"] == "dsh")
+        codex = self.p["codex"]
+        g = G.create_group({"name": "无 Claude", "cwd": str(PROJ), "mode": "deep", "gate": False,
+                            "members": [codex, dsh["id"]], "lead": codex, "reporter": dsh["id"]})
+        self.assertEqual((g.view()["lead_now"], g.view()["reporter_now"]), (codex, dsh["id"]))
+        G.update_group(g, {"lead_jobs": 0})
+        lead = G.person(codex)
+        self.assertEqual(g._spare(lead, [(lead, {"title": "实现"})], True)[0][0]["id"], dsh["id"])
+        g.post("user", "项目进度如何？")
+
+        def report(_key, p, *_args, **_kwargs):
+            if p["cli"] == "dsh":
+                raise RuntimeError("DSH 暂时无法调用")
+            self.assertEqual(p["cli"], "codex")
+            return {"report": "项目继续推进"}, set(), {}
+
+        with patch.object(G, "call_as", side_effect=report) as call:
+            m = G.make_report(g)
+        self.assertEqual([c.args[1]["cli"] for c in call.call_args_list], ["dsh", "codex"])
+        self.assertEqual(m["from"], codex)
+        self.assertIn("Codex 代写", m["text"])
+
+    def test_add_deepseek_from_group_settings(self):
+        with tempfile.TemporaryDirectory(prefix="ccnb-group-people-") as temp:
+            path = Path(temp) / "people.json"
+            existing = [p for p in G.people() if p["cli"] != "dsh"]
+            G._write(path, existing)
+            with patch.object(G, "PEOPLE", path):
+                codex = self.p["codex"]
+                g = self.mk(clis=("codex",))
+                opt_in = {"members": [codex, G.NEW_DSH_MEMBER], "lead": G.NEW_DSH_MEMBER, "reporter": codex}
+                with self.assertRaises(ValueError):
+                    G.update_group(g, {**opt_in, "files": ["../outside.txt"]})
+                self.assertEqual(G.people(), existing)
+                self.assertEqual(g.d["members"], [codex])
+
+                G.update_group(g, opt_in)
+                dsh = next(p for p in G.people() if p["cli"] == "dsh")
+                self.assertEqual(g.d["members"], [codex, dsh["id"]])
+                self.assertEqual((g.d["lead"], g.d["reporter"]), (dsh["id"], codex))
+                another = G.create_group({"name": "DSH 群", "cwd": str(PROJ), "members": [G.NEW_DSH_MEMBER],
+                                          "reporter": G.NEW_DSH_MEMBER})
+                self.assertEqual(another.d["members"], [dsh["id"]])
+                self.assertEqual(another.d["reporter"], dsh["id"])
+                self.assertEqual(sum(p["cli"] == "dsh" for p in G.people()), 1)
+
     def test_deep_flow(self):
         A = [{"to": n, "title": "方案" + n, "brief": "写", "need_sources": True} for n in ("Codex", "@gemini", "Claude", "不存在")]
         plan(lead=[{"content": "交底", "assignments": A, "questions": ["问一"]}, {"assignments": A}, {"assignments": A[:1]},
@@ -772,7 +820,9 @@ class T(unittest.TestCase):
         g.user_says("再来")
         wait(g)
         m = G.make_report(g)
-        self.assertIn("由 Claude 代写", m["text"])
+        self.assertEqual(m["from"], self.p["codex"])
+        self.assertIn("由 Codex 代写", m["text"])
+        self.assertFalse(any(call["cli"] == "claude" for call in calls()))
 
     def test_nested_json(self):
         plan(report=json.dumps({"report": "里面的正文"}), codex={"action": "say", "messages": [json.dumps({"action": "say", "messages": ["真话"]})]})

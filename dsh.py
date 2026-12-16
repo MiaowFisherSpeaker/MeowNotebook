@@ -4,6 +4,7 @@ import binascii
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,8 +58,13 @@ def token():
     return value
 
 
-def web_url():
-    return f"http://localhost:{PORT}/?token={quote(token())}"
+def web_url(sid=None):
+    url = f"http://localhost:{PORT}/?token={quote(token())}"
+    if not sid:
+        return url
+    if not isinstance(sid, str) or not ID.fullmatch(sid) or sid not in sessions(force=True):
+        raise ValueError("当前 DSH Web 中没有这个会话，请检查 DSH_HOME 和端口设置")
+    return url + "#meownotebook=" + quote(sid)
 
 
 def _cookie(failed=None):
@@ -78,8 +84,9 @@ def _cookie(failed=None):
 def rpc(endpoint, request=None):
     rpc_id = str(uuid.uuid4())
     arg = "_request" if endpoint == "session/list" else "request"
+    args = request if endpoint == "$events/result" else ({} if request is None else {arg: request})
     body = json.dumps({"type": "client-request", "rpcId": rpc_id, "method": endpoint,
-                       "payload": {"args": {} if request is None else {arg: request}}}, ensure_ascii=False).encode()
+                       "payload": {"args": args}}, ensure_ascii=False).encode()
     cookie = _cookie()
     for _ in range(2):
         status, _, raw = _request("POST", "/api/" + endpoint, {
@@ -109,11 +116,150 @@ def sessions(force=False):
         if force or now - _sessions[0] >= 1:
             try:
                 rows = {row["sessionId"]: row for row in rpc("session/list", {})["items"]
-                        if ID.fullmatch(row["sessionId"])}
+                        if ID.fullmatch(row["sessionId"]) and row.get("origin") != "subagent"
+                        and not row.get("delegationDepth")}
             except (RuntimeError, ValueError):
                 rows = {}
             _sessions = now, rows
         return _sessions[1]
+
+
+class RemoteInputs:
+    """One DSH owner stream. Reconnect on demand and let the host replay pending events."""
+
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.started = False
+        self.client = None
+        self.events = {}
+        self.submitting = set()
+        self.archived = set()
+
+    def _read(self):
+        try:
+            binary = shutil.which(BIN)
+            if not binary:
+                return
+            config = {"bin": str(Path(binary).resolve()), "port": PORT, "cookie": _cookie()}
+            with subprocess.Popen(["node", Path(__file__).with_name("dsh-events.mjs")],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as proc:
+                print(json.dumps(config), file=proc.stdin, flush=True)
+                for line in proc.stdout:
+                    self.update(json.loads(line))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                self.started = False
+                self.client = None
+                self.events.clear()
+                self.archived.clear()
+                self.lock.notify_all()
+
+    def update(self, frame):
+        with self.lock:
+            if frame["type"] == "ready":
+                self.client = frame["clientId"]
+            elif frame["type"] == "archived":
+                self.archived = set(frame["ids"])
+            elif frame["type"] == "cancel":
+                self.events.pop(frame["eventId"], None)
+            elif frame["type"] == "waterfall":
+                self.events[frame["eventId"]] = frame
+            self.lock.notify_all()
+
+    def ensure_started(self):
+        with self.lock:
+            if not self.started:
+                self.started = True
+                threading.Thread(target=self._read, daemon=True).start()
+
+    def snapshot(self):
+        """Compare event identities, including replacements within the same session."""
+        with self.lock:
+            return ({key: event["agentId"] for key, event in self.events.items()}, self.archived.copy())
+
+    def pending(self, sid, wait=False):
+        def matching():
+            return [e for e in self.events.values() if e["agentId"] == sid]
+
+        self.ensure_started()
+        with self.lock:
+            if wait:
+                self.lock.wait_for(lambda: not self.started or matching(), timeout=1)
+            return matching()
+
+    def answer(self, sid, event_id, value):
+        with self.lock:
+            event = self.events.get(event_id)
+            if not self.client or not event or event["agentId"] != sid or event_id in self.submitting:
+                raise ValueError("请求已失效或已在其他窗口处理，请刷新会话")
+            if event["event"] == "approval/request":
+                if value not in ("allowed-once", "rejected"):
+                    raise ValueError("无效的批准操作")
+            elif event["event"] == "user-questions/request":
+                value = _question_answers(event["request"]["questions"], value)
+            else:
+                raise ValueError("请在 DSH Web 中处理该请求")
+            client = self.client
+            self.submitting.add(event_id)
+        try:
+            rpc("$events/result", {"clientId": client, "eventId": event_id,
+                                   "outcome": {"kind": "result", "value": value}})
+            with self.lock:
+                if client == self.client:
+                    self.events.pop(event_id, None)
+        finally:
+            with self.lock:
+                self.submitting.discard(event_id)
+
+
+def _question_answers(questions, values):
+    if not isinstance(values, list) or len(questions) != len(values):
+        raise ValueError("请回答所有问题")
+    answers = []
+    for q, item in zip(questions, values):
+        if not isinstance(item, dict):
+            raise ValueError("答案格式无效")
+        selected, custom = item.get("selected", []), item.get("custom", "")
+        options = [o["label"] for o in q.get("options", [])]
+        if (not isinstance(selected, list) or any(label not in options for label in selected)
+                or not isinstance(custom, str) or not (selected or custom.strip())
+                or (not q.get("multiSelect") and len(selected) + bool(custom.strip()) > 1)):
+            raise ValueError("请检查所选答案")
+        intent = q.get("intent") or {}
+        if intent.get("kind") == "approval" and (custom or len(selected) != 1
+                or selected[0] not in (intent["approve"], intent["reject"])):
+            raise ValueError("请选择允许或拒绝")
+        answer = {"id": q["id"], "selected": selected}
+        if custom.strip():
+            answer["custom"] = custom.strip()
+        answers.append(answer)
+    return {"answers": answers}
+
+
+inputs = RemoteInputs()
+
+
+def pending_details(sid):
+    events = inputs.pending(sid, wait=True)
+    if not events and not inputs.client:
+        raise RuntimeError("DSH 请求通道未连接，请检查 Node.js 和 DSH 安装，或打开 DSH Web")
+    calls = {e["request"]["callId"] for e in events if e["request"].get("callId")}
+    if not calls:
+        return events
+    try:
+        page = rpc("session/events", {"address": {"kind": "session", "sessionId": sid}, "maxMessages": 20})
+    except (ValueError, RuntimeError):
+        return events
+    arguments = {e["data"]["callId"]: e["data"]["arguments"] for row in page["records"]
+                 if (e := row.get("event", {})).get("type") == "tool/call" and e["data"].get("callId") in calls}
+    return [dict(e, arguments=arguments.get(e["request"].get("callId"))) for e in events]
+
+
+def web_title(row):
+    title = ((row.get("projections") or {}).get("values") or {}).get("title")
+    return title if isinstance(title, str) else None
 
 
 def state(sid):
@@ -356,7 +502,16 @@ def serve_web():
     """Run the local Web UI and exchange its printed URL for a private token file."""
     TOKEN_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     TOKEN_FILE.unlink(missing_ok=True)
-    with subprocess.Popen([BIN, "web", "--host", "127.0.0.1", "--port", str(PORT), "--no-open"],
+    with tempfile.TemporaryDirectory(prefix="ccnb-dsh-web-") as tmp:
+        patch = Path(tmp) / "web.yml"
+        plugin = {"id": "meownotebook-web", "name": str(Path(__file__).resolve().with_name("dsh-web.mjs"))}
+        patch.write_text(json.dumps([{"insert": [plugin]}]), encoding="utf-8")
+        return _run_web([BIN, "--profile", "web", "--patch", str(patch), "--host", "127.0.0.1",
+                         "--port", str(PORT), "--no-open"])
+
+
+def _run_web(command):
+    with subprocess.Popen(command,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
         def stop(_signum, _frame):
             if proc.poll() is None:

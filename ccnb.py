@@ -45,19 +45,24 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import ProxyHandler, build_opener
 
 import agy_history
+import codex_accounts
+import codex_side
 import dsh
 import groups
+import load
 import qqbot
 import quota
 import term
 import uploads
 import updater
+import workspace
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 NOTES = ROOT / "data" / "notes"
 STARS = ROOT / "data" / "stars.json"
 SUMMARIES = ROOT / "data" / "summaries"
+WORKTREES = (ROOT / "data" / "worktrees").resolve()
 PROJECTS = term.CC_HOME / "projects"
 PROCS = term.CC_HOME / "sessions"  # cc 给每个运行中的进程登记的 <pid>.json(当前会话 ID、目录…)
 HOST = os.environ.get("CCNB_HOST", "127.0.0.1")
@@ -155,16 +160,26 @@ def _group_prompt(text):
     )
 
 
+TEMP_ROOTS = (Path("/tmp"), Path("/var/tmp"), Path("/private/tmp"))
+
+
 def excluded_workspace(cwd):
     if not cwd:
         return False
     path = Path(cwd)
+    # Agent scratch sessions use the temp root or a generated working
+    # directory immediately below it. Preserve Git checkouts and worktrees.
+    for root in TEMP_ROOTS:
+        if path == root or (path.parent == root and not (path / ".git").exists()):
+            return True
     return (any(part.casefold() in {".cache", "groupchat", "anytimegroupchat"} for part in path.parts)
             or path.is_relative_to(groups.DATA.resolve()))
 
 
 def excluded_session(meta):
-    return excluded_workspace(meta.get("cwd")) or bool(meta.get("_group_prompt") or meta.get("_dsh_subagent"))
+    return (excluded_workspace(meta.get("cwd"))
+            or any(meta.get(k) for k in ("_group_prompt", "_dsh_subagent", "_codex_subagent"))
+            or meta.get("id") in codex_side.hidden_side_ids())
 
 
 class SessionParser:
@@ -488,6 +503,11 @@ class CodexParser(SessionParser):
             return
         meta, cur = self.meta, self.cur
         if t == "session_meta":
+            source = p.get("source")
+            if source == "subagent" or (isinstance(source, dict) and "subagent" in source):
+                meta["_codex_subagent"] = True
+            if p.get("forked_from_id"):
+                meta["forked_from"] = p["forked_from_id"]
             meta["cwd"] = meta["cwd"] or p.get("cwd")
             meta["started"] = meta["started"] or p.get("timestamp") or ts
             return
@@ -530,6 +550,8 @@ class CodexParser(SessionParser):
                 return
             self.turn_id = tid
             self._new_turn("question", text, ts)
+            if tid:
+                self.cur["turn_id"] = tid
             self._first_question(text)
         else:
             txt = "\n\n".join(c.get("text", "") for c in content if c.get("text")).strip()
@@ -975,10 +997,17 @@ _index_lock = threading.Lock()
 INDEX_MAX_AGE = 1.0  # 秒:同一个请求里(列表循环、终端关联)反复调用时复用,不必每次 stat 全部文件
 
 
-def session_index():
+def _invalidate_index():
     global _index
     with _index_lock:
-        if _index and time.monotonic() - _index[0] < INDEX_MAX_AGE:
+        _index = None
+
+
+def session_index():
+    global _index
+    hidden_sides = tuple(sorted(codex_side.hidden_side_ids()))
+    with _index_lock:
+        if _index and time.monotonic() - _index[0] < INDEX_MAX_AGE and _index[1][1] == hidden_sides:
             return _index[2]
     files = []
     sync_codex_links()
@@ -990,7 +1019,7 @@ def session_index():
         key = _file_key(p, st)
         files.append((p, key[0] / 1e9, key))
     files.sort(key=lambda x: x[1], reverse=True)
-    key = tuple((p, stamp) for p, _, stamp in files)
+    key = (tuple((p, stamp) for p, _, stamp in files), hidden_sides)
     with _index_lock:
         idx = _index[2] if _index and _index[1] == key and not _index[2].incomplete else SessionIndex(files)
         _index = (time.monotonic(), key, idx)
@@ -1799,9 +1828,11 @@ def dsh_row(sid):
         return None
     path = dsh.LINKS / f"{sid}.jsonl"
     row = dsh.sessions().get(sid) if path.exists() or sid.startswith("session-") else None
-    if path.exists() and visible_record(path):
-        return {"cwd": cached_meta(path)["cwd"], **(row or {})}
-    if row and row.get("blank") and not excluded_workspace(row.get("cwd")):
+    if path.exists():
+        if visible_record(path):
+            return {"cwd": cached_meta(path)["cwd"], **(row or {})}
+        return None
+    if row and not excluded_workspace(row.get("cwd")):
         return row
     return None
 
@@ -1809,7 +1840,17 @@ def dsh_row(sid):
 def dsh_view(sid):
     try:
         s = dsh.state(sid)
-        return {"online": True, "running": s["running"], "pending": s.get("pendingInput") or [], "queue": dsh.queue_items(s)}
+        pending = s.get("pendingInput") or []
+        view = {"online": True, "running": s["running"], "pending": pending, "queue": dsh.queue_items(s)}
+        if not pending:
+            dsh.inputs.ensure_started()
+        view["archived"] = sid in dsh.inputs.archived
+        if pending:
+            try:
+                view["requests"] = dsh.pending_details(sid)
+            except (RuntimeError, ValueError) as exc:
+                view["error"] = str(exc)
+        return view
     except (RuntimeError, ValueError) as exc:
         return {"online": False, "error": str(exc)}
 
@@ -2255,17 +2296,108 @@ def changed_turns(path, have, version, turns):
     return [t for i, t in enumerate(turns) if i >= len(old) or old[i] != sigs[i]]
 
 
+# 几百轮的会话压缩后也有几百 KB,差网络下一次传完要几十秒、中途断了又得从头来。
+# 所以完整数据只带最近几轮的全文,更早的先给占位(题目开头 + 标记 lite),网页再用 /turns 一小块一小块补齐
+LITE_BYTES = 120_000   # 首次全文的预算(压缩前)
+CHUNK_BYTES = 150_000  # 之后每一块
+LITE_Q = 120
+
+
+def _turn_size(t):
+    return len(json.dumps(t, ensure_ascii=False).encode())
+
+
+def lite_turn(t):
+    cut = lambda q: {"q": q[:LITE_Q], "qlen": len(q)}  # noqa: E731  qlen:问题地图的横条按原长画
+    lite = {**t, **cut(t["q"]), "texts": [], "notes": [], "lite": True,
+            "follows": [{**x, **cut(x["q"]), "at": 0} for x in t.get("follows", ())]}
+    lite.pop("reasoning", None)
+    return lite
+
+
+def lite_turns(turns, at=0):
+    """最近的几轮(不超过预算,至少一轮)和 at 附近几轮给全文,其余占位。"""
+    budget, start = LITE_BYTES, len(turns)
+    while start and (start == len(turns) or budget >= 0):
+        start -= 1
+        budget -= _turn_size(turns[start])
+    if len(turns) > 1 and budget < 0 and start < len(turns) - 1:
+        start += 1
+    return [t if i >= start or (at and at - 2 <= t["n"] <= at + 3) else lite_turn(t) for i, t in enumerate(turns)]
+
+
+def turns_before(turns, before):
+    """编号小于 before 的最近一块全文(至少一轮)。"""
+    out, size = [], 0
+    for t in reversed(turns[:max(0, before - 1)]):
+        size += _turn_size(t)
+        if out and size > CHUNK_BYTES:
+            break
+        out.append(t)
+    return out[::-1]
+
+
 def session_summary(path):
     meta = cached_meta(path)
     mtime = _file_key(path)[0] / 1e9
-    return {
-        "id": meta["id"], "title": meta["title"], "cwd": meta["cwd"] or path.parent.name, "cli": meta.get("cli", "claude"),
+    cli = meta.get("cli", "claude")
+    out = {
+        "id": meta["id"], "title": meta["title"], "cwd": meta["cwd"] or path.parent.name, "cli": cli,
         "first_q": meta["first_q"], "questions": meta["questions"],
         "started": meta["started"], "updated": meta["updated"], "mtime": mtime,
         "active": time.time() - mtime < ACTIVE_SECONDS,
         "noted": note_path(meta["id"]).exists() or any(note_path(x.stem).exists() for x in predecessors(path)),
         "via": {"platform": "qq", "label": "QQ"} if session_via(path) else None,
     }
+    if cli == "codex":
+        sides = codex_side.list_sides(meta["id"])
+        if sides:
+            out["side_count"] = len(sides)
+            out["side_running"] = any(s["running"] for s in sides)
+        if meta.get("forked_from"):
+            out["forked_from"] = meta["forked_from"]
+    return out
+
+
+def new_web_session(body):
+    cwd = body.get("cwd") or ""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        raise ValueError("需要绝对路径")
+    prefs = cli_prefs()
+    cli = body.get("cli") or prefs["cli"]
+    if cli not in term.CLI_IDS:
+        raise ValueError("不支持的命令行")
+    model, effort = prefs["model"].get(cli), prefs["effort"].get(cli)
+    cwd = str(Path(cwd).resolve())
+    if cli == "dsh" and (not os.path.isdir(cwd) or excluded_workspace(cwd)):
+        raise ValueError("请选择有效的 Notebook 项目目录")
+    checkout = None
+    base = body.get("worktree")
+    if base is not None:
+        if not isinstance(base, str) or len(base) > 250 or "\x00" in base:
+            raise ValueError("工作树起点无效")
+        checkout = workspace.create_worktree(cwd, base.strip(), WORKTREES)
+        cwd = checkout["cwd"]
+    try:
+        if cli == "dsh":
+            sid = dsh.create(cwd)
+            result = {"sid": sid, "cli": cli, "warning": None}
+            if model or effort:
+                try:
+                    dsh.selection(sid, model, effort)
+                except (RuntimeError, ValueError) as exc:
+                    result["warning"] = str(exc)
+        else:
+            name = term.new_session(cwd, cli=cli, effort=effort, model=model)
+            t = next((t for t in term.list_sessions() if t["name"] == name), None)
+            result = {"term": name, "sid": t and t["launch_sid"], "cli": cli}
+    except (OSError, RuntimeError, ValueError) as exc:
+        if checkout:
+            raise ValueError(f"会话启动失败: {exc}。已创建工作树: {cwd}") from exc
+        raise
+    if checkout:
+        result["worktree"] = checkout
+    return result
 
 
 # ---------------------------------------------------------------- 整理版发回 QQ
@@ -2569,6 +2701,7 @@ def _publish(event):
 
 
 def watcher():
+    inputs, archived = {}, set()
     files, notes, terms_key, last_terms = {}, _notes_key(), None, 0
     while True:
         time.sleep(1)
@@ -2593,6 +2726,11 @@ def watcher():
             changed += [sid for sid in set(nk) | set(notes) if nk.get(sid) != notes.get(sid)]
             files, notes = now, nk
             ev = {}
+            current, hidden = dsh.inputs.snapshot()
+            if current != inputs or hidden != archived:
+                ids = {sid for _, sid in current.items() ^ inputs.items()} | (hidden ^ archived)
+                ev["dsh"] = sorted(ids - idx.excluded)
+                inputs, archived = current, hidden
             if changed:
                 ev["changed"] = sorted(set(changed))
             if time.monotonic() - last_terms >= 2:  # 终端状态要读屏幕标题(tmux capture-pane),两秒一次
@@ -2840,9 +2978,19 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"cli": "dsh", "sid": m.group(1)})
                 name = continue_session(m.group(1))
                 return self._json({"term": name})
+            m = re.fullmatch(r"/api/dsh/([\w-]+)/(answer|unarchive)", u.path)
+            if m:
+                b = self._body()
+                sid = m.group(1)
+                if not dsh_row(sid):
+                    raise ValueError("找不到该 DSH 会话")
+                if m.group(2) == "unarchive":
+                    dsh.rpc("workspace/unarchiveSession", {"sessionId": sid})
+                else:
+                    dsh.inputs.answer(sid, b.get("eventId"), b.get("value"))
+                return self._json({"ok": True})
             if u.path == "/api/dsh/web":
-                self._body()
-                return self._json({"url": dsh.web_url()})
+                return self._json({"url": dsh.web_url(self._body().get("sid"))})
             m = re.fullmatch(r"/api/dsh/([\w-]+)/note", u.path)
             if m:
                 self._body()
@@ -2883,6 +3031,96 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/quota":  # 会启动进程去查,所以是 POST(要求同源)
                 why = self._body().get("why")
                 return self._json(quota.get({"open": quota.OPEN_AGE, "auto": quota.AUTO_AGE}.get(why), manual=why == "manual"))
+            if u.path == "/api/codex/accounts/save":
+                b = self._body()
+                acc = codex_accounts.save_current(b.get("label"))
+                return self._json({"ok": True, "account": acc, "state": codex_accounts_state(sync_live=False)})
+            if u.path == "/api/codex/accounts/rename":
+                b = self._body()
+                acc = codex_accounts.rename_account(str(b.get("id") or ""), b.get("label"))
+                return self._json({"ok": True, "account": acc, "state": codex_accounts_state(sync_live=False)})
+            if u.path == "/api/codex/accounts/delete":
+                b = self._body()
+                res = codex_accounts.delete_account(str(b.get("id") or ""))
+                quota.forget_codex_account(res["deleted"])
+                return self._json({**res, "state": codex_accounts_state(sync_live=False)})
+            if u.path == "/api/codex/accounts/switch":
+                b = self._body()
+                try:
+                    res = codex_accounts_switch(
+                        str(b.get("id") or ""),
+                        stop_notebook_terms=bool(b.get("stop_notebook_terms")),
+                        restart_daemon=b.get("restart_daemon", True) is not False,
+                    )
+                except codex_accounts.SwitchBlockedError as exc:
+                    return self._json({
+                        "error": str(exc),
+                        "blocked": True,
+                        "can_stop_notebook": exc.can_stop_notebook,
+                        "processes": exc.processes,
+                    }, 409)
+                return self._json({**res, "state": codex_accounts_state(sync_live=False)})
+            if u.path == "/api/codex/login/start":
+                b = self._body()
+                job = codex_accounts.start_login(b.get("label"), restart=bool(b.get("restart")))
+                return self._json({"ok": True, "login": job})
+            if u.path == "/api/codex/login/cancel":
+                codex_accounts.cancel_login()
+                return self._json({"ok": True, "login": None})
+            if u.path == "/api/codex/sides":
+                b = self._body()
+                parent_sid = str(b.get("parent_sid") or "")
+                p = find_session(parent_sid)
+                if not p or not is_codex(p):
+                    raise ValueError("主会话还没有已落盘的 Codex 对话记录，请先发一条消息后再开侧栏讨论")
+                cwd = b.get("cwd") or cached_meta(p).get("cwd")
+                side = codex_side.create_side(
+                    parent_sid=parent_sid,
+                    turn_n=b.get("turn_n"),
+                    turn_id=b.get("turn_id"),
+                    title=b.get("title"),
+                    topic=b.get("topic"),
+                    cwd=cwd,
+                    model=b.get("model"),
+                    effort=b.get("effort"),
+                    initial_text=b.get("text"),
+                    initial_quotes=b.get("quotes"),
+                )
+                _invalidate_index()
+                return self._json({"ok": True, "side": side, "sides": codex_side.list_sides(parent_sid)})
+            m = re.fullmatch(r"/api/codex/sides/([\w-]+)/(send|conclude|stop|rename|promote|delete)", u.path)
+            if m:
+                side_id, act = m.group(1), m.group(2)
+                b = self._body()
+                if act == "send":
+                    side = codex_side.send_message(
+                        side_id,
+                        b.get("text") or "",
+                        quotes=b.get("quotes"),
+                        model=b.get("model") if "model" in b else None,
+                        effort=b.get("effort") if "effort" in b else None,
+                        mode="steer" if b.get("mode") == "steer" else "send",
+                    )
+                    return self._json({"ok": True, "side": side, "sides": codex_side.list_sides(side["parent_sid"])})
+                if act == "conclude":
+                    side = codex_side.conclude_side(side_id)
+                    return self._json({"ok": True, "side": side, "sides": codex_side.list_sides(side["parent_sid"])})
+                if act == "stop":
+                    side = codex_side.stop_side(side_id)
+                    return self._json({"ok": True, "side": side})
+                if act == "rename":
+                    side = codex_side.rename_side(side_id, b.get("title"), b.get("topic"))
+                    return self._json({"ok": True, "side": side, "sides": codex_side.list_sides(side["parent_sid"])})
+                if act == "promote":
+                    side = codex_side.promote_side(side_id)
+                    sync_codex_links(force=True)
+                    _invalidate_index()
+                    return self._json({"ok": True, "side": side, "sides": codex_side.list_sides(side["parent_sid"])})
+                if act == "delete":
+                    res = codex_side.delete_side(side_id)
+                    (CODEX_LINKS / f"{side_id}.jsonl").unlink(missing_ok=True)
+                    _invalidate_index()
+                    return self._json({**res, "sides": codex_side.list_sides(res["parent_sid"])})
             m = re.fullmatch(r"/api/sessions/([\w-]+)/info", u.path)
             if m:
                 return self._json(session_info_command(m.group(1), str(self._body().get("cmd") or "")))
@@ -2898,28 +3136,7 @@ class Handler(SimpleHTTPRequestHandler):
                 term.kill_session(m.group(1))
                 return self._json({"ok": True})
             if u.path == "/api/terms/new":  # 侧栏项目名右边的 new:在这个目录新开一个 cc(或选好的 codex / agy)
-                b = self._body()
-                cwd = b.get("cwd") or ""
-                if not os.path.isabs(cwd):
-                    raise ValueError("需要绝对路径")
-                prefs = cli_prefs()
-                cli = b.get("cli") or prefs["cli"]
-                if cli == "dsh":
-                    cwd = str(Path(cwd).resolve())
-                    if not os.path.isdir(cwd) or excluded_workspace(cwd):
-                        raise ValueError("请选择有效的 Notebook 项目目录")
-                    sid = dsh.create(cwd)
-                    model, effort = prefs["model"].get(cli), prefs["effort"].get(cli)
-                    warning = None
-                    if model or effort:
-                        try:
-                            dsh.selection(sid, model, effort)
-                        except (RuntimeError, ValueError) as exc:
-                            warning = str(exc)
-                    return self._json({"sid": sid, "cli": cli, "warning": warning})
-                name = term.new_session(cwd, cli=cli, effort=prefs["effort"].get(cli), model=prefs["model"].get(cli))
-                t = next((t for t in term.list_sessions() if t["name"] == name), None)
-                return self._json({"term": name, "sid": t and t["launch_sid"], "cli": cli})
+                return self._json(new_web_session(self._body()))
             m = re.fullmatch(r"/api/sessions/([\w-]+)/send-note", u.path)
             if m:
                 return self._json({"ok": True, "to": send_note(m.group(1))})
@@ -2977,7 +3194,9 @@ class Handler(SimpleHTTPRequestHandler):
                     self.headers.get("Sec-Fetch-Mode") != "navigate" or self.headers.get("Sec-Fetch-User") != "?1"):
                 return self.send_error(403)
             try:
-                url = dsh.web_url()
+                url = dsh.web_url(q.get("sid", [None])[0])
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 404)
             except RuntimeError as exc:
                 return self._json({"error": str(exc)}, 503)
             self.send_response(303)
@@ -3012,6 +3231,10 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(fs_list(q.get("path", ["~"])[0], q.get("hidden", ["0"])[0] == "1"))
             if u.path == "/api/fs/read":
                 return self._json(fs_read(q.get("path", [""])[0], q.get("cwd", [""])[0] or None))
+            if u.path == "/api/workspace":
+                return self._json(workspace.status(q.get("cwd", [""])[0]))
+            if u.path == "/api/workspace/diff":
+                return self._json(workspace.diff(*(q.get(k, [""])[0] for k in ("cwd", "path", "scope", "previous"))))
             if u.path == "/api/fs/raw":
                 return self._raw_file(q.get("path", [""])[0], q.get("dl", ["0"])[0] == "1")
             if u.path == "/api/file":
@@ -3025,6 +3248,20 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"terms": link_terms(term.list_sessions())})
             if u.path == "/api/quota":
                 return self._json(quota.get())
+            if u.path == "/api/codex/accounts":
+                return self._json(codex_accounts_state())
+            if u.path == "/api/codex/login":
+                return self._json({"login": codex_accounts.login_status()})
+            if u.path == "/api/codex/sides":
+                parent = q.get("parent", [""])[0]
+                sides = codex_side.list_sides(parent) if parent else []
+                want = q.get("side", [""])[0]
+                active = codex_side.get_side(want) if want else (codex_side.get_side(sides[0]["id"]) if sides else None)
+                return self._json({"sides": sides, "side": active})
+            m = re.fullmatch(r"/api/codex/sides/([\w-]+)", u.path)
+            if m:
+                side = codex_side.get_side(m.group(1))
+                return self._json(side or {"error": "not found"}, 200 if side else 404)
             if u.path == "/api/ports":  # 桌面客户端用:自动转发
                 ports = listening_ports()
                 if dsh.TOKEN_FILE.is_file() and not any(p["port"] == dsh.PORT for p in ports):
@@ -3052,6 +3289,10 @@ class Handler(SimpleHTTPRequestHandler):
                 terms = link_terms(term.list_sessions())
                 running = {t["sid"] or t["launch_sid"]: t["name"] for t in terms}
                 dsh_sessions = dsh.sessions()
+                if dsh_sessions:
+                    dsh.inputs.ensure_started()
+                events, archived = dsh.inputs.snapshot()
+                waiting = set(events.values())
                 items = []
                 for t in terms:  # 刚启动、还没提问的会话也列出来
                     sid = t["sid"] or t["launch_sid"]
@@ -3072,35 +3313,68 @@ class Handler(SimpleHTTPRequestHandler):
                             row = dsh_sessions.get(s["id"], {})
                             s["running"] = bool(row.get("agentAvailable"))
                             s["busy"] = bool(row.get("running"))
+                            s["waiting"] = s["id"] in waiting
+                            s["archived"] = s["id"] in archived
+                            s["title"] = dsh.web_title(row) or s["title"]
                         s["forks"] = session_forks(p)
                         items.append(s)
                 known = {s["id"] for s in items}
+                excluded = session_index().excluded
                 for sid, row in dsh_sessions.items():
                     cwd = row.get("cwd")
-                    if sid not in known and row.get("blank") and not excluded_workspace(cwd):
+                    if sid not in known and sid not in excluded and not excluded_workspace(cwd):
                         mt = (row.get("updatedAt") or 0) / 1000
-                        items.append({"id": sid, "title": "DeepSeek Harness 新会话", "cwd": cwd or str(Path.home()),
+                        items.append({"id": sid, "title": dsh.web_title(row) or "DeepSeek Harness 新会话",
+                                      "cwd": cwd or str(Path.home()),
                                       "first_q": "", "cli": "dsh", "questions": 0, "started": None, "updated": None,
                                       "mtime": mt, "active": bool(row.get("running")), "noted": False,
-                                      "running": True, "busy": bool(row.get("running"))})
+                                      "running": True, "busy": bool(row.get("running")), "waiting": sid in waiting,
+                                      "archived": sid in archived})
+                projects = {}
+                for item in items:
+                    cwd = item.get("cwd")
+                    if cwd not in projects:
+                        projects[cwd] = workspace.project_for(cwd, WORKTREES)
+                    if projects[cwd]:
+                        item["project_cwd"] = projects[cwd]
                 return self._json({"sessions": items, "terms": terms, "excluded": sorted(session_index().excluded),
                                    "now": time.time(), "qq": qqbot.info()})
+            if u.path == "/api/load":  # 悬浮球:服务器负载和 SSH 链路质量
+                return self._json(load.get())
+            m = re.fullmatch(r"/api/session/([\w-]+)/turns", u.path)  # 补齐占位的轮次
+            if m:
+                if FORK_RE.fullmatch(m.group(1)):
+                    p = (find_fork(m.group(1)) or (None, None))[1]
+                else:
+                    p = find_session(m.group(1))
+                if not p:
+                    return self._json({"error": "not found"}, 404)
+                before = q.get("before", [""])[0]
+                return self._json({"turns": turns_before(cached_parse(p)[1], int(before) if before.isdigit() else 0)})
             m = re.fullmatch(r"/api/session/([\w-]+)", u.path)
+            at = q.get("at", [""])[0]
+            at = int(at) if at.isdigit() else 0
+            thin = (lambda ts: lite_turns(ts, at)) if q.get("lite", ["0"])[0] == "1" else (lambda ts: ts)
             if m and FORK_RE.fullmatch(m.group(1)):
-                return self._json(self._fork(m.group(1), q.get("v", [""])[0]))
+                res = self._fork(m.group(1), q.get("v", [""])[0])
+                if "turns" in res and not res.get("delta"):
+                    res["turns"] = thin(res["turns"])
+                return self._json(res)
             if m:
                 sid = m.group(1)
                 p = find_session(sid)
                 snapshot = dsh_view(sid) if (p and is_dsh(p)) else None
                 if not p or not cached_meta(p)["questions"]:
                     row = dsh_row(sid) if p is None or is_dsh(p) else None
-                    if row and row.get("blank"):
+                    if row:
                         snapshot = snapshot or dsh_view(sid)
+                        snapshot["blank"] = bool(row.get("blank"))
                         if q.get("v", [""])[0] == "pending-dsh":
                             return self._json({"unchanged": True, "version": "pending-dsh", "dsh": snapshot})
                         return self._json({"pending": True, "active": snapshot.get("running", False), "version": "pending-dsh",
                                            "note": None, "turns": [], "dsh": snapshot,
-                                           "meta": {"id": sid, "title": "DeepSeek Harness 新会话", "cwd": row.get("cwd"),
+                                           "meta": {"id": sid, "title": dsh.web_title(row) or "DeepSeek Harness 新会话",
+                                                    "cwd": row.get("cwd"),
                                                     "cli": "dsh", "questions": 0, "started": None, "updated": None}})
                     terms = link_terms(term.list_sessions())
                     if sid in _agy_aliases:
@@ -3131,7 +3405,7 @@ class Handler(SimpleHTTPRequestHandler):
                 changed = changed_turns(p, have, version, turns)
                 if changed is not None:  # 进行中的会话:只回变化的轮次,前端只重画这些
                     return self._json({**res, "delta": True, "count": len(turns), "turns": changed})
-                return self._json({**res, "turns": turns, "note": note, "forks": session_forks(p)})
+                return self._json({**res, "turns": thin(turns), "note": note, "forks": session_forks(p)})
         except Exception as e:  # noqa: BLE001  本地工具,错误直接回给页面
             return self._json({"error": repr(e)}, 500)
         if u.path.startswith("/api/"):
@@ -3353,8 +3627,50 @@ def project_cwds():
     return out
 
 
+def _codex_terms():
+    terms = link_terms(term.list_sessions())
+    for t in terms:
+        if t.get("cli") == "codex":
+            p = t.get("sid") and find_session(t["sid"])
+            t["title"] = (cached_meta(p)["title"] if p else None) or pending_title(t)
+    return terms
+
+
+def codex_accounts_state(sync_live=True):
+    return codex_accounts.status(
+        terms=_codex_terms(),
+        group_pids=groups.active_pids(),
+        quota_by_account=quota.codex_account_quotas(),
+        ignore_pids=quota.active_codex_pids(),
+        sync_live=sync_live,
+        side_pids=codex_side.active_pids(),
+        side_busy=codex_side.is_busy(),
+    )
+
+
+def codex_accounts_switch(target_id, stop_notebook_terms=False, restart_daemon=True):
+    res = codex_accounts.switch_account(
+        target_id,
+        stop_notebook_terms=stop_notebook_terms,
+        restart_daemon=restart_daemon,
+        terms=_codex_terms(),
+        group_pids=groups.active_pids(),
+        ignore_pids=quota.active_codex_pids(),
+        quota_lock=quota._one,
+        side_pids=codex_side.active_pids(),
+        side_busy=codex_side.is_busy(),
+    )
+    if res.get("switched"):
+        codex_side.shutdown_if_idle()
+        quota.on_codex_switched(res["account"]["id"], refresh=True)
+    return res
+
+
 def cmd_serve(_):
     NOTES.mkdir(parents=True, exist_ok=True)
+    codex_accounts.cleanup_stale_logins()
+    codex_accounts.set_notifier(lambda: _publish({"codex_accounts": True}))
+    codex_side.set_notifier(lambda ev: _publish({"codex_side": ev}))
     ThreadingHTTPServer.daemon_threads = True
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     threading.Thread(target=watcher, daemon=True).start()
@@ -3695,6 +4011,123 @@ def cmd_qq(args):
         qqbot.Bot(cfg, verbose=True).run()
 
 
+def cmd_codex(args):
+    act = args.action
+    if act in ("status", "list", "ls"):
+        st = codex_accounts_state()
+        print(f"CODEX_HOME: {st['codex_home']}")
+        print(f"凭据模式: {st['store_mode']}" + ("" if st["store_ok"] else f" (不可切换: {st['store_error']})"))
+        cur = st["active"]
+        if cur:
+            tag = "已存档" if st["active_saved"] else "未存档"
+            plan = f" · {cur['plan']}" if cur.get("plan") else ""
+            extra = f" ({cur['email']})" if cur.get("email") and cur["email"] != cur["label"] else ""
+            print(f"当前登录: {cur['label']}{extra}{plan} [{tag}]")
+        else:
+            print("当前登录: 无")
+        if st["accounts"]:
+            print("\n已保存账号:")
+            for a in st["accounts"]:
+                mark = "* " if a["active"] else "  "
+                plan = f"  {a['plan']}" if a.get("plan") else ""
+                email = f"  {a['email']}" if a.get("email") and a["email"] != a["label"] else ""
+                aid = f"  ..{a['account_id_short']}" if a.get("account_id_short") else ""
+                print(f"{mark}{a['id']}  {a['label']}{email}{plan}{aid}")
+        else:
+            print("\n还没有已保存的账号。运行 `python3 ccnb.py codex save [备注]` 保存当前登录，或 `python3 ccnb.py codex add [备注]` 登录新账号。")
+        procs = st["processes"]
+        if any(procs.values()):
+            print("\n运行中的 Codex 进程:")
+            for t in procs["notebook_terms"]:
+                print(f"  [Notebook 终端] {t['title']} ({t['name']}, PID {','.join(map(str, t['pids']))})")
+            for g in procs["group_runs"]:
+                print(f"  [群聊任务] PID {g['pid']}")
+            for d in procs["daemon"]:
+                print(f"  [app-server daemon] PID {d['pid']}")
+            for e in procs["external"]:
+                print(f"  [外部进程] PID {e['pid']}  {e['cmd'][:80]}")
+        return
+    if act == "save":
+        try:
+            acc = codex_accounts.save_current(args.label)
+        except Exception as exc:  # noqa: BLE001
+            sys.exit(str(exc))
+        print(f"已保存当前 Codex 账号: {acc['label']} ({acc['id']})")
+        return
+    if act == "rename":
+        try:
+            target = codex_accounts.resolve_account(args.target)
+            acc = codex_accounts.rename_account(target["id"], args.label)
+        except Exception as exc:  # noqa: BLE001
+            sys.exit(str(exc))
+        print(f"已重命名: {acc['label']} ({acc['id']})")
+        return
+    if act in ("remove", "rm", "delete"):
+        try:
+            target = codex_accounts.resolve_account(args.target)
+            res = codex_accounts.delete_account(target["id"])
+            quota.forget_codex_account(res["deleted"])
+        except Exception as exc:  # noqa: BLE001
+            sys.exit(str(exc))
+        print(f"已删除存档: {res['label']} ({res['deleted']})（未改动当前登录）")
+        return
+    if act == "use":
+        try:
+            target = codex_accounts.resolve_account(args.target)
+            res = codex_accounts_switch(
+                target["id"],
+                stop_notebook_terms=args.stop_terms,
+                restart_daemon=not args.no_daemon_restart,
+            )
+        except codex_accounts.SwitchBlockedError as exc:
+            hint = "\n提示: 加 --stop-terms 可自动结束 MeowNotebook 内的 Codex 终端后切换（记录保留）。" if exc.can_stop_notebook else ""
+            sys.exit(f"无法切换: {exc}{hint}")
+        except Exception as exc:  # noqa: BLE001
+            sys.exit(f"切换失败: {exc}")
+        acc = res["account"]
+        if res.get("already_active"):
+            print(f"当前已经是 {acc['label']} ({acc['id']})")
+            return
+        print(f"已切换到 Codex 账号: {acc['label']} ({acc['id']})")
+        if res.get("auto_backed_up"):
+            print(f"已自动备份原登录: {res['auto_backed_up']}")
+        if res.get("stopped_terms"):
+            print("已结束 Notebook Codex 终端: " + "、".join(t["title"] for t in res["stopped_terms"]))
+        if res.get("daemon_restarted"):
+            print("已重启 codex app-server daemon")
+        elif res.get("daemon_warning"):
+            print(f"提示: {res['daemon_warning']}")
+        return
+    if act == "add":
+        try:
+            codex_accounts.start_login(label=args.label, restart=True)
+        except Exception as exc:  # noqa: BLE001
+            sys.exit(str(exc))
+        shown = False
+        try:
+            while True:
+                st = codex_accounts.login_status()
+                if not st:
+                    sys.exit("登录已取消")
+                if not shown and st.get("url") and st.get("code"):
+                    print("请在浏览器打开下面链接并输入一次性代码（不会影响当前已登录账号）:\n")
+                    print(f"  链接: {st['url']}")
+                    print(f"  代码: {st['code']}\n")
+                    print("等待授权完成…（Ctrl+C 取消）", flush=True)
+                    shown = True
+                if st["status"] == "done":
+                    acc = st["account"]
+                    print(f"已添加账号: {acc['label']} ({acc['id']})")
+                    print(f"切换到这个账号: python3 ccnb.py codex use {acc['id']}")
+                    return
+                if st["status"] == "error":
+                    sys.exit(st.get("error") or "登录失败")
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            codex_accounts.cancel_login()
+            sys.exit("\n已取消登录，当前账号未受影响")
+
+
 def cmd_list(args):
     for p in all_session_files():
         if successor(p):
@@ -3735,6 +4168,29 @@ def main():
     qa = sub.add_parser("qq")
     qa.add_argument("action", choices=["setup", "probe"])
     qa.set_defaults(fn=cmd_qq)
+    cx = sub.add_parser("codex", help="Codex 多账号管理（只切换 auth.json，不改 config.toml）")
+    cx_sub = cx.add_subparsers(dest="action", required=True)
+    for alias in ("status", "list", "ls"):
+        cx_sub.add_parser(alias).set_defaults(fn=cmd_codex)
+    cx_save = cx_sub.add_parser("save", help="保存当前 live auth.json 到账号库")
+    cx_save.add_argument("label", nargs="?", help="备注名（可选）")
+    cx_save.set_defaults(fn=cmd_codex)
+    cx_add = cx_sub.add_parser("add", help="用隔离临时目录执行 device-auth 添加新账号")
+    cx_add.add_argument("label", nargs="?", help="备注名（可选）")
+    cx_add.set_defaults(fn=cmd_codex)
+    cx_use = cx_sub.add_parser("use", help="切换到已保存的 Codex 账号")
+    cx_use.add_argument("target", help="账号 ID、备注名或邮箱")
+    cx_use.add_argument("--stop-terms", action="store_true", help="如有 MeowNotebook 内的 Codex 终端，先结束它们再切换")
+    cx_use.add_argument("--no-daemon-restart", action="store_true", help="切换后不自动重启 codex app-server daemon")
+    cx_use.set_defaults(fn=cmd_codex)
+    cx_ren = cx_sub.add_parser("rename", help="修改已保存账号的备注名")
+    cx_ren.add_argument("target", help="账号 ID、备注名或邮箱")
+    cx_ren.add_argument("label", help="新的备注名")
+    cx_ren.set_defaults(fn=cmd_codex)
+    for alias in ("remove", "rm", "delete"):
+        cx_rm = cx_sub.add_parser(alias, help="删除账号存档（不登出当前登录）")
+        cx_rm.add_argument("target", help="账号 ID、备注名或邮箱")
+        cx_rm.set_defaults(fn=cmd_codex)
     la = sub.add_parser("launch")
     la.add_argument("--detach", action="store_true", help="只在后台启动,不在本终端 attach")
     la.add_argument("cc_args", nargs=argparse.REMAINDER)

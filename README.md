@@ -67,7 +67,8 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
 - cc 正在回答时可以点"停止"(= Esc);弹出选择菜单(确认、提问、`/model`…)时,选项显示在输入框上方,点一下就选。
   cc 向你提问时(可能一次几个问题、可能多选)同样点选项;想自己写答案就直接在输入框里输入发送。
 - 终端默认收起,点输入框右下的"打开终端"或 Ctrl/⌘+J 打开:那就是 cc 的真实终端,和本机终端完全同步。
-- 侧栏项目名右边的 **new**:在这个目录开一个新 cc。
+- 侧栏项目名右边的 **new**:在这个目录开一个新会话。点 **工作树** 可以从指定 Git 提交另建一个独立工作树,新会话仍列在原项目下。
+- 会话里的 **改动** 面板显示实际工作目录和 Git 分支,可以分别查看已暂存、未暂存和未跟踪文件的差异,或打开只读文件预览。
 - 侧栏顶部的 **Claude / Codex / Antigravity / DeepSeek Harness** 标签按工具列出会话和数量，
   有会话在回答 / 在等你选择时亮一个点。选中哪个,项目上的 new 就用它打开(同样以 bypass 模式运行);
   只有其他命令行会话的项目收在列表底下的"其他项目"里,也能直接 new。运行中的会话标着"回答中 / 等你选择 / 运行中"。
@@ -83,13 +84,29 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
     没在运行的历史会话发消息时以 `codex resume` 在后台启动;回答中插进来的消息显示成 #n-1 这样的追问。
     网页开的 Codex 以 `--no-daemon` 运行(不用 codex 共享的后台服务),这样才能知道每个终端在哪个会话;
     会话正在别的 codex 窗口里打开时,网页会提示,不会再开一个进程同时写它。
+    - **Codex 多账号切换**:在悬浮球 Codex 额度旁点 **切号**,或打开 **设置 → Codex 账号** 管理。
+      只按快照切换 `$CODEX_HOME/auth.json`(不改 `config.toml`、无常驻进程、仅支持 `file` 凭据模式),存档保存在
+      `data/codex-accounts/`(权限 700/600,不进仓库)。切换前会先把当前最新 token 同步存档(未存档会自动备份),
+      默认拦住正在运行的 Codex 进程(支持一键结束 MeowNotebook 内的 Codex 终端再切换,记录保留;外部终端与群聊任务仍需先结束;
+      如检测到 `codex app-server daemon` 会自动重启),切完自动刷新额度并记住各账号上次额度。
+      **添加新账号**会在独立临时目录里执行 `codex login --device-auth`,不改动当前登录。
+    - **Codex 原生侧栏讨论与通用「引用」**:在会话正文、侧栏回答、文件预览或工作区改动 diff 中划词会浮出工具条(右键菜单与每轮标题栏同样支持),
+      可一键 **❝ 引用到主对话**(输入框上方以引用卡片形式挂载,保留 LaTeX 公式、Markdown 与代码行号,支持多段引用)或 **⑂ 侧栏讨论**。
+      右侧停靠区的 **侧栏讨论** 面板(快捷键 `Alt+S` / `Ctrl+Shift+S`)基于 Codex 原生 `thread/fork`（带 `lastTurnId` 精确从指定轮次分叉）
+      运行在 `read-only` 只读沙箱中——可读代码、跑只读检查命令,但绝不改写项目文件、不干扰主会话开发进程;支持多子主题切换、按需启动与空闲自动退出、
+      一键 **✦ 总结并带回主对话**、**提升为主会话** 或删除清理。
   - **agy**:读取 Antigravity CLI 本机保存的问答,使用会话标题或第一条提问。历史会话可以搜索、收藏和用
     `agy --resume` 继续。Linux 上的运行中终端会自动关联到对应的会话标签。问答里的本地文件链接在 Notebook
     中打开预览,网页链接用浏览器打开。
   - **DSH**:从侧栏 **DeepSeek Harness** 标签进入。用项目旁的 **new** 或 **从目录新建 DSH 会话** 开始，
     可以导入历史、续聊、排队、引导、中断、发图片、换模型及思考强度。`/status` 显示该会话的状态和 token 用量。
     同一目录的新会话会归到 DSH Web 的同一个工作区。
-    权限确认、Agent 提问、文件上传和插件管理在 **打开 DSH Web** 里处理。
+    在输入框旁点 **在 DSH Web 打开此会话**，即可在 3080 打开同一个会话。即使还没发送第一条消息，Web 侧栏没有列出这个空会话，也能直接打开。
+    侧栏的 **打开 DSH Web** 保留 Web 上次的选择。已归档的会话可以点 **恢复到项目列表**。
+    等待确认时，输入框上方会显示工具、原因和可用的调用参数。可以 **仅允许这一次**、**拒绝** 或回答 Agent 的提问。
+    两端共享请求，在一端处理后，另一端会自动更新。事件连接不可用时，仍可点 **打开 DSH Web** 处理。
+
+项目列表会过滤临时目录根及其下一级的非 Git 工作目录（如 `/tmp/ccnb-agy-…`），也会过滤有明确子代理标记的 Codex 和 DSH 会话。原始记录保留在各 CLI 中。
 
 ### DeepSeek Harness（可选）
 
@@ -102,7 +119,9 @@ python3 dsh.py serve
 
 `dsh.py serve` 启动监听在 `127.0.0.1:3080` 的官方 DSH Web，并把启动令牌存进 `~/.dsh/meownotebook-web-token`。
 在 Notebook 的 DSH 标签页点击 **打开 DSH Web**，或从 [Notebook 登录入口](http://localhost:8765/dsh) 打开。
-这两个入口会用服务当前的启动令牌登录 DSH Web。进入后可在模型设置里登录 DeepSeek 或添加 API Key。远程浏览器需要转发
+这两个入口会用服务当前的启动令牌登录 DSH Web。指定会话跳转依赖 `dsh.py serve` 加载的 `dsh-web.mjs` 插件和浏览器本地存储。
+升级 DSH 前请等正在执行及等待批准的任务结束，停止 DSH Web 后再升级并重新启动，避免正在运行的服务加载到另一版本的前端插件。
+进入后可在模型设置里登录 DeepSeek 或添加 API Key。远程浏览器需要转发
 `8765` 和 `3080`，桌面客户端可自动转发 DSH 端口。[DeepSeek Harness 官方仓库](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5)
 
 `DSH_HOME` 可指定 DSH 资料目录，`DSH_BIN` 可指定可执行文件。两个服务需使用相同的 `DSH_HOME`、`CCNB_DSH_PORT`
@@ -123,6 +142,9 @@ python3 dsh.py serve
 
 左边图标栏的"群聊"(`#/g`)是单独的一页。Claude、Codex、Gemini(agy) 和 DeepSeek Harness 都可以作为群成员，你是群主。
 
+在 **群设置** 里勾选成员,并选择 **跟进人** 和 **汇报人**。例如只勾选 Codex 和 DeepSeek Harness,让 Codex 派活、DeepSeek 写报告。
+如果还没有 DeepSeek Harness 人物,在 **成员** 里勾选 **DeepSeek Harness**,保存时会创建默认人物。也可以在 **人物 → 自己填一个** 里设置自己的名字、型号和人设。**人物** 里还能选择用于 AI 起草和 QQ 传话的辅助命令行。
+
 - **按项目分组**:项目就是工作目录,每个项目里可以建多个群;人物是全局的,一个人可以进多个群。
 - **自由聊**:没有固定分工,每个成员自己决定说话还是跳过。你说一句话后默认最多发言 12 次就休息,
   输入框上面随时能改(0 = 不限);单次发言最长时间、每群和全站的每日调用上限也都能改,群设置里有闲聊 / 深入讨论 / 长任务三档。
@@ -139,7 +161,7 @@ python3 dsh.py serve
   每次变动都有记录。你定为完成 / 不做的,成员不能再改;也可以设成都要你验收。
 - **记忆跟着人走**:默认只有记下它的群能用,放开到本项目 / 所有群要你批准。
 - **链接核实**:消息里的链接标着"已打开 / 未打开",是程序按工具记录判断的。agy 在这种模式下打不开网页,它的链接一律是"未打开"。
-- **汇报**:默认由 Gemini 写,它出错时由 Claude 代写并注明。
+- **汇报**:由指定成员写。自动时优先选群里的 Gemini,失败时由其他群成员代写并注明。
 - **型号和思考强度**:每个人物单独选;auto = 跟着命令行自己的设定(cc、codex 用网页新会话的默认或它自己的配置,agy 读它自己的设置)。
 - **终止**:马上停掉并封存这次聊天,可以顺便写汇报;下一句话开始新话题,任务和记忆留着。
 - **权限**(每个人物单独设):*auto* 用各自命令行的完整能力——Claude 在项目目录里以 auto 模式读写、跑命令、用 skills;Codex 用自己的配置,读整个项目、跑命令,
@@ -396,6 +418,12 @@ python3 ccnb.py link               # 当前会话的网页链接(--turn N 指定
 python3 ccnb.py pending            # 今天更新过、还没整理完的会话
 python3 ccnb.py qq setup           # 配置 QQ 机器人(交互式,AppSecret 不显示)
 python3 ccnb.py qq probe           # QQ 机器人排查
+python3 ccnb.py codex status       # 查看 Codex 账号库、当前登录与运行中进程
+python3 ccnb.py codex save [备注]  # 保存当前 live auth.json 到账号库
+python3 ccnb.py codex add [备注]   # 用隔离临时目录执行 device-auth 添加新账号
+python3 ccnb.py codex use <账号>   # 切换账号(--stop-terms 可先结束 Notebook 内 Codex 终端)
+python3 ccnb.py codex rename <账号> <新备注>
+python3 ccnb.py codex remove <账号> # 仅删除存档,不登出当前登录
 ```
 
 不想让 `cc` 遮住 C 编译器,就改 `shell/cc.bash` 里的函数名。
@@ -448,7 +476,7 @@ python3 ccnb.py qq probe           # QQ 机器人排查
 
 - 读取:cc 数据目录下的 `projects/*/*.jsonl`(cc 自己的会话记录,只读)。
 - 写入(都在 `data/`,不进仓库):`notes/` 整理稿、`summaries/` 总结、`stars.json` 收藏、`panes/` 终端↔会话对应、
-  `qqbot.json` / `qqbot-state.json` QQ 机器人配置和状态、`server.log` 日志。
+  `codex-accounts/` Codex 账号快照(权限 700/600)、`codex-sides.json` Codex 侧栏讨论注册表、`qqbot.json` / `qqbot-state.json` QQ 机器人配置和状态、`server.log` 日志。
 - 卸载(`./install.sh --uninstall`)不会删除 `data/`。
 
 ### 项目结构
@@ -459,6 +487,8 @@ python3 ccnb.py qq probe           # QQ 机器人排查
 | `term.py` | tmux 会话管理、网页终端的 WebSocket 桥接 |
 | `qqbot.py` | QQ 机器人(可选) |
 | `quota.py` | 悬浮球里三个 agent 的额度(用它们自己的命令查,不耗 token) |
+| `codex_accounts.py` | Codex 多账号切换(只切 `auth.json`、切前同步 token、隔离 device-auth 登录) |
+| `codex_side.py` | Codex 原生侧栏讨论(基于 `codex app-server` 的只读 `thread/fork`、流式对话与结论收敛) |
 | `hook.py` | 挂在 `cc` 启动的进程上的 hook,记录终端当前所在会话 |
 | `updater.py` | 版本号与网站自身的更新(检查、快进、重启) |
 | `app/` | 桌面和 Android 客户端(Tauri)，`android/` 安卓端原生代码，`ui/` 登录界面,`src-tauri/src/tunnel.rs` SSH 端口转发 |

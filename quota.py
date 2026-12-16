@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import codex_accounts
 import term
 
 FILE = Path(__file__).resolve().parent / "data" / "quota.json"
@@ -29,9 +30,16 @@ OPEN_AGE = 5 * 60  # 打开面板时,超过这么久就刷新
 
 _lock = threading.Lock()
 _state = None      # {cli: {"windows": [...], "at": 秒, "error": str|None, "tried": 秒, "plan": str|None}}
+_codex_accounts = None  # {account_id: {"windows": [...], "at": 秒, "error": str|None, "tried": 秒, "plan": str|None}}
+_codex_pid = None  # 正在跑 _codex() 时记录子进程 PID，避免被账号切换当成外部进程拦住
 _busy = set()      # 排队或正在查的
 _no_auto = set()   # 输出认不出来(版本太老等):只在手动点时再试
 _one = threading.Lock()
+
+
+def active_codex_pids():
+    with _lock:
+        return {_codex_pid} if _codex_pid else set()
 
 
 class Unrecognized(RuntimeError):
@@ -159,7 +167,10 @@ def _agy():
 
 
 def _codex():
+    global _codex_pid
     p = _popen([term.CODEX_BIN, "app-server"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    with _lock:
+        _codex_pid = p.pid
     sel = selectors.DefaultSelector()
     buf = b""
     fd = p.stdout.fileno()
@@ -195,6 +206,9 @@ def _codex():
                     return parse_codex(d.get("result") or {})
         raise RuntimeError(f"{TIMEOUT} 秒没有返回")
     finally:
+        with _lock:
+            if _codex_pid == p.pid:
+                _codex_pid = None
         sel.close()
         _kill(p)
         for f in (p.stdin, p.stdout):
@@ -208,20 +222,87 @@ FETCH = {"claude": _claude, "codex": _codex, "agy": _agy}
 
 
 def _load():
-    global _state
+    global _state, _codex_accounts
     if _state is None:
         try:
             d = json.loads(FILE.read_text())
             _state = {k: v for k, v in d.items() if k in FETCH and isinstance(v, dict)}
+            ca = d.get("codex_accounts")
+            _codex_accounts = {k: v for k, v in ca.items() if isinstance(v, dict)} if isinstance(ca, dict) else {}
         except (OSError, ValueError, AttributeError):
             _state = {}
+            _codex_accounts = {}
     return _state
+
+
+def _save_locked():
+    payload = {**_state, "codex_accounts": _codex_accounts or {}}
+    tmp = FILE.with_suffix(".tmp")
+    try:
+        FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False))
+        os.replace(tmp, FILE)
+    except OSError:
+        pass
+
+
+def _sync_codex_slot_locked(live_id):
+    """如果 live auth.json 已经在外部（如 CLI）切到了别的账号，马上切到该账号自己的缓存，不混用旧账号额度。"""
+    st = _load()
+    cur = st.get("codex")
+    if not live_id:
+        return
+    if isinstance(cur, dict) and cur.get("account_id") and cur.get("account_id") != live_id:
+        cached = (_codex_accounts or {}).get(live_id)
+        st["codex"] = {**cached, "account_id": live_id, "tried": 0} if cached else {"windows": [], "account_id": live_id, "tried": 0}
+        _save_locked()
+    elif isinstance(cur, dict) and not cur.get("account_id") and cur.get("windows"):
+        cur["account_id"] = live_id
+        if live_id not in (_codex_accounts or {}):
+            _codex_accounts[live_id] = {k: cur[k] for k in ("windows", "plan", "at", "error") if k in cur}
+            _save_locked()
+
+
+def codex_account_quotas():
+    with _lock:
+        _load()
+        return {k: dict(v) for k, v in (_codex_accounts or {}).items()}
+
+
+def forget_codex_account(account_id):
+    with _lock:
+        _load()
+        if (_codex_accounts or {}).pop(account_id, None) is not None:
+            _save_locked()
+
+
+def on_codex_switched(account_id, refresh=True):
+    """切号后把 codex 额度槽切换到新账号缓存（若有），并立即在后台刷新一次。"""
+    todo = []
+    with _lock:
+        st = _load()
+        cached = (_codex_accounts or {}).get(account_id)
+        if cached:
+            st["codex"] = {**cached, "account_id": account_id, "tried": 0}
+        else:
+            st["codex"] = {"windows": [], "account_id": account_id, "tried": 0, "error": None}
+        _save_locked()
+        if refresh and "codex" not in _busy and shutil.which(term.CLIS["codex"]["bin"]):
+            _busy.add("codex")
+            todo.append("codex")
+    if todo:
+        threading.Thread(target=_work, args=(todo,), daemon=True).start()
 
 
 def _work(todo):
     for cli in todo:
+        acc_id = None
+        stale = False
         with _one:
             res = {"error": None}
+            if cli == "codex":
+                live_before = codex_accounts.live_identity()
+                acc_id = live_before["id"] if live_before else None
             try:
                 res["windows"], res["plan"] = FETCH[cli]()
                 res["at"] = time.time()
@@ -230,30 +311,49 @@ def _work(todo):
                 res["error"] = str(e)[:200] or type(e).__name__
                 if isinstance(e, Unrecognized):
                     _no_auto.add(cli)
+            if cli == "codex":
+                live_after = codex_accounts.live_identity()
+                after_id = live_after["id"] if live_after else None
+                if acc_id != after_id:
+                    stale = True
+                elif acc_id:
+                    res["account_id"] = acc_id
         with _lock:
-            _load()[cli] = {**_load().get(cli, {}), **res, "tried": time.time()}
+            st = _load()
+            if not stale:
+                prev = st.get(cli, {})
+                if cli == "codex" and acc_id and prev.get("account_id") and prev.get("account_id") != acc_id:
+                    prev = (_codex_accounts or {}).get(acc_id, {})
+                merged = {**prev, **res, "tried": time.time()}
+                st[cli] = merged
+                if cli == "codex" and acc_id:
+                    _codex_accounts[acc_id] = {k: merged[k] for k in ("windows", "plan", "at", "error") if k in merged}
+                _save_locked()
             _busy.discard(cli)
-            tmp = FILE.with_suffix(".tmp")
-            try:
-                tmp.write_text(json.dumps(_state, ensure_ascii=False))
-                os.replace(tmp, FILE)
-            except OSError:
-                pass
 
 
 def get(max_age=None, manual=False):
     """缓存的额度,马上返回。max_age:超过这么久没查过的在后台查;manual:用户点了刷新。"""
     if manual:
         max_age = MIN_AGE
+    codex_sum = codex_accounts.active_summary()
+    live_codex_id = codex_sum["active"]["id"] if codex_sum.get("active") else None
     with _lock:
         st, todo = _load(), []
+        _sync_codex_slot_locked(live_codex_id)
         have = [c for c in FETCH if shutil.which(term.CLIS[c]["bin"])]
         if max_age is not None:
             for c in have:
                 if c not in _busy and (manual or c not in _no_auto) and time.time() - st.get(c, {}).get("tried", 0) >= max(MIN_AGE, max_age):
                     todo.append(c)
             _busy.update(todo)
-        out = [{"id": c, "label": term.CLIS[c]["label"], "busy": c in _busy, "windows": [], **st.get(c, {})} for c in have]
+        out = []
+        for c in have:
+            entry = {"id": c, "label": term.CLIS[c]["label"], "busy": c in _busy, "windows": [], **st.get(c, {})}
+            if c == "codex":
+                entry["account"] = codex_sum.get("active")
+                entry["saved_accounts"] = codex_sum.get("saved_count", 0)
+            out.append(entry)
     if todo:
         threading.Thread(target=_work, args=(todo,), daemon=True).start()
     return {"agents": out}

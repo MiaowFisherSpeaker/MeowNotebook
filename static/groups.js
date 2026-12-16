@@ -231,7 +231,7 @@ function gRenderSide() {
   const el = G('#g-pane');
   if (el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;  // 正在填,别打断
   if (gp.tab === 'members') gSet(el, (d.goal ? `<div class="g-note"><b>目标</b>${esc(d.goal)}</div>` : '') + (d.notes ? `<div class="g-note"><b>群公告</b>${esc(d.notes)}</div>` : '') + (d.consensus ? `<div class="g-note"><b>目前的共识</b>${esc(d.consensus)}</div>` : '') +
-    d.members.map(id => { const p = gPerson(id); return p ? `<div class="g-mem">${gAvatar(p)}<div><b>${esc(p.name)}</b><i>${esc(gModelText(p))}${d.lead_now === id ? ' · 跟进人' : ''}${(p.access || 'auto') !== 'auto' ? ' · ' + G_ACC[p.access] : ''}</i>
+    d.members.map(id => { const p = gPerson(id); return p ? `<div class="g-mem">${gAvatar(p)}<div><b>${esc(p.name)}</b><i>${esc(gModelText(p))}${d.lead_now === id ? ' · 跟进人' : ''}${d.reporter_now === id ? ' · 汇报人' : ''}${(p.access || 'auto') !== 'auto' ? ' · ' + G_ACC[p.access] : ''}</i>
       <p>${p.persona ? esc(p.persona) : '<span class="muted">没有人设,自由发挥</span>'}</p></div><button class="link" data-person="${id}">编辑</button></div>` : ''; }).join('') +
     '<button data-op="settings" class="wide">加人 / 移出</button>');
   else if (gp.tab === 'tasks') gSet(el, `<p class="muted">不用先定死:在群里说就行,${esc(gPerson(d.lead_now)?.name || '跟进人')}会跟进、增改任务。你定为完成 / 不做的,他们不能再改。</p>` +
@@ -398,43 +398,65 @@ function gClose() { $('#g-modal').hidden = true; $('#g-modal').innerHTML = ''; }
 $('#g-modal').addEventListener('click', e => { if (e.target.closest('.x')) gClose(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#g-modal').hidden) { e.stopPropagation(); gClose(); } }, true);
 
-const gPick = (sel = []) => `<div class="g-pick">${gp.ov.people.map(p => `<label><input type="checkbox" name="member" value="${p.id}" ${sel.includes(p.id) ? 'checked' : ''}>${gAvatar(p, '', 'sm')} ${esc(p.name)}<i>${esc(gCli(p.cli)?.label)}</i></label>`).join('')}</div>`;
+const NEW_DSH_MEMBER = 'new-dsh-member';
+function gPick(sel = []) {
+  const rows = gp.ov.people.map(p => `<label><input type="checkbox" name="member" value="${p.id}" ${sel.includes(p.id) ? 'checked' : ''}>${gAvatar(p, '', 'sm')} ${esc(p.name)}<i>${esc(gCli(p.cli)?.label)}</i></label>`);
+  if (!gp.ov.people.some(p => p.cli === 'dsh') && gCli('dsh')?.available) {
+    rows.push(`<label><input type="checkbox" name="member" value="${NEW_DSH_MEMBER}">DeepSeek Harness<i>保存时创建默认人物</i></label>`);
+  }
+  return `<div class="g-pick">${rows.join('')}</div>`;
+}
 const gChecked = f => [...f.querySelectorAll('[name=member]:checked')].map(x => x.value);
 const gProjects = () => `<datalist id="g-projs">${gp.ov.projects.map(c => `<option value="${esc(c)}">`).join('')}</datalist>`;
 const gCliSel = (v, name = 'cli') => `<select name="${name}">${gp.ov.clis.map(c => `<option value="${c.id}" ${c.id === v ? 'selected' : ''}>${esc(c.label)}${c.available ? '' : '(没装)'}</option>`).join('')}</select>`;
+const gRoles = '<div class="g-two"><label>跟进人<select name="lead"></select></label><label>汇报人<select name="reporter"></select></label></div>';
+function gBindRoles(f, roles = {}) {
+  function fill(name, selected) {
+    const select = f.elements[name];
+    select.replaceChildren(new Option(name === 'lead' ? '自动（群内优先 Claude）' : '自动（群内优先 Gemini）', ''));
+    for (const id of gChecked(f)) {
+      const label = id === NEW_DSH_MEMBER ? 'DeepSeek Harness' : gPerson(id)?.name || id;
+      select.add(new Option(label, id, false, id === selected));
+    }
+  }
+  fill('lead', roles.lead); fill('reporter', roles.reporter);
+  f.addEventListener('change', e => {
+    if (e.target.name !== 'member') return;
+    fill('lead', f.lead.value); fill('reporter', f.reporter.value);
+  });
+}
 
 function gNewGroup(cwd = gp.d?.cwd || '') {
   if (!gp.ov) return;
-  gDialog('建群', `${gProjects()}<label>项目目录<input name="cwd" list="g-projs" value="${esc(cwd)}" placeholder="/home/…/项目" required></label>
+  const f = gDialog('建群', `${gProjects()}<label>项目目录<input name="cwd" list="g-projs" value="${esc(cwd)}" placeholder="/home/…/项目" required></label>
     <div class="g-ai"><label>说一句想干什么,让 AI 帮你填(先出草稿,你审过才建)<textarea name="hint" rows="2" placeholder="如:找可商用的鸟声数据集,要有人专门挑毛病"></textarea></label><button value="ai">AI 起草</button></div>
     <div class="g-or">或者自己填</div>
     <label>群名<input name="name" maxlength="40"></label><label>目标(可空)<textarea name="goal" rows="2"></textarea></label>
-    <label>成员</label>${gPick(gp.ov.people.slice(0, 3).map(p => p.id))}<div class="btns"><button value="make" class="primary">建群</button></div>`,
+    <label>成员</label>${gPick(gp.d?.cwd === cwd ? gp.d.members : gp.ov.people.slice(0, 3).map(p => p.id))}${gRoles}<div class="btns"><button value="make" class="primary">建群</button></div>`,
   async (f, by) => {
     if (by?.value === 'ai') {
       const r = await gPost('/draft', { kind: 'group', cwd: f.cwd.value, hint: f.hint.value });
       if (r) toast('AI 在起草,好了会出现在左上角', 2500);
       return r;
     }
-    const r = await gPost('/create', { cwd: f.cwd.value, name: f.name.value || f.elements.name.value, goal: f.goal.value, members: gChecked(f) });
+    const r = await gPost('/create', { cwd: f.cwd.value, name: f.elements.name.value, goal: f.goal.value, members: gChecked(f), lead: f.lead.value, reporter: f.reporter.value });
     if (r) location.hash = '#/g/' + r.id;
     return r;
   });
+  gBindRoles(f, gp.d?.cwd === cwd ? gp.d : {});
 }
 function gSettings() {
   const d = gp.d;
   const f = gDialog('群设置', `<label>群名<input name="name" maxlength="40" value="${esc(d.name)}"></label><label>目标<textarea name="goal" rows="3">${esc(d.goal)}</textarea></label>
-    <label>群公告(成员每次都看得到)<textarea name="notes" rows="2">${esc(d.notes)}</textarea></label><label>成员</label>${gPick(d.members)}
+    <label>群公告(成员每次都看得到)<textarea name="notes" rows="2">${esc(d.notes)}</textarea></label><label>成员</label>${gPick(d.members)}${gRoles}
     <div class="g-two"><label>模式<select name="mode"><option value="chat">闲聊:短句,自由聊</option><option value="deep" ${d.mode === 'deep' ? 'selected' : ''}>攻坚:跟进人派活,各自独立写,互审,交报告</option></select></label>
       <label>攻坚开工前<select name="gate"><option value="1">先给我看计划</option><option value="" ${d.gate ? '' : 'selected'}>直接开工</option></select></label></div>
     <div class="g-presets">场景:<button type="button" data-preset="12,120,10">闲聊</button><button type="button" data-preset="40,300,20">深入讨论</button><button type="button" data-preset="0,800,45">长任务</button></div>
     <div class="g-two"><label>每轮最多发言几次(0 = 不限)<input name="cap" type="number" min="0" max="1000" value="${d.cap}"></label><label>本群每天最多调用<input name="daily" type="number" min="1" max="5000" value="${d.daily}"></label>
       <label>单次发言最长(分钟)<input name="minutes" type="number" min="1" max="120" value="${d.minutes}"></label>
-      <label>攻坚:每轮 Claude 最多调用几次(0 = 不限)<input name="claude_cap" type="number" min="0" max="500" value="${d.claude_cap}"></label><label>攻坚:每轮 Claude 最多亲自干几份活<input name="lead_jobs" type="number" min="0" max="100" value="${d.lead_jobs}"></label>
+      <label>攻坚:Claude 当跟进人时每轮最多调用几次(0 = 不限)<input name="claude_cap" type="number" min="0" max="500" value="${d.claude_cap}"></label><label>攻坚:跟进人每轮最多亲自干几份活<input name="lead_jobs" type="number" min="0" max="100" value="${d.lead_jobs}"></label>
       <label>任务完成<select name="accept"><option value="lead">跟进人可以直接标完成</option><option value="me" ${d.accept === 'me' ? 'selected' : ''}>都要我验收</option></select></label></div>
     <p class="muted">一次发言 = 一次命令行调用,里面可以搜索、打开网页很多次,最后发 1~3 条消息。</p>
-    <label>跟进人(盯任务进度,随时改任务)<select name="lead"><option value="">自动(Claude)</option>${d.members.map(id => `<option value="${id}" ${d.lead === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
-    <label>汇报人<select name="reporter"><option value="">自动(Gemini)</option>${d.members.map(id => `<option value="${id}" ${d.reporter === id ? 'selected' : ''}>${esc(gPerson(id)?.name)}</option>`).join('')}</select></label>
     <label>共识(跟进人维护,你也能改)<textarea name="consensus" rows="2">${esc(d.consensus)}</textarea></label>
     <label>成员能查哪些记录(会话、收藏、笔记、群聊;只读)<select name="records">${Object.entries(G_REC).map(([k, v]) => `<option value="${k}" ${d.records === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <p class="muted">查到的原文会发给该人物配置的模型提供商。权限设成“只聊”的人物查不了。</p>
@@ -442,6 +464,7 @@ function gSettings() {
     <div class="btns"><button type="button" class="danger" id="g-del">删除群</button><span class="sp"></span><button class="primary">保存</button></div>`,
   f => gPost(`/${d.id}/update`, { name: f.elements.name.value, goal: f.goal.value, notes: f.notes.value, members: gChecked(f), cap: f.cap.value, daily: f.daily.value, minutes: f.minutes.value, claude_cap: f.claude_cap.value, lead_jobs: f.lead_jobs.value, accept: f.accept.value, records: f.records.value, consensus: f.consensus.value, gate: !!f.gate.value, ...(f.mode.value !== d.mode ? { mode: f.mode.value } : {}), lead: f.lead.value || null,
     reporter: f.reporter.value || null, files: f.files.value.split('\n').map(x => x.trim()).filter(Boolean) }));
+  gBindRoles(f, d);
   f.addEventListener('click', e => {
     const x = e.target.closest('[data-preset]'); if (!x) return;
     [f.cap.value, f.daily.value, f.minutes.value] = x.dataset.preset.split(',');
@@ -454,10 +477,11 @@ function gSettings() {
 function gPeople() {
   const f = gDialog('人物', `<p class="muted">人物是全局的,一个人可以进多个群,记忆跟着人走。</p>${gp.ov.people.map(p => `<div class="g-mem">${gAvatar(p)}<div><b>${esc(p.name)}</b><i>${esc(gModelText(p))}</i><p>${esc(p.persona) || '<span class="muted">没有人设</span>'}</p></div><button type="button" class="link" data-edit="${p.id}">编辑</button></div>`).join('')}
     <div class="g-ai"><label>说一句,让 AI 起草一个人物<input name="hint" placeholder="如:专挑许可证漏洞的人"></label><button value="ai">AI 起草</button></div>
-    <div class="g-two"><label>辅助用的 Claude 型号(起草、QQ 传话、代写汇报)<select name="model"></select></label><label>思考强度<select name="effort"></select></label></div>
+    <label>辅助命令行（AI 起草、QQ 传话）${gCliSel(gp.ov.aux.cli || 'claude')}</label>
+    <div class="g-two"><label>辅助型号<select name="model"></select></label><label>思考强度<select name="effort"></select></label></div>
     <div class="btns"><button value="aux">保存辅助型号</button><button type="button" class="primary" id="g-padd">自己填一个</button></div>`,
   async (f, by) => {
-    if (by?.value === 'aux') return gPost('/settings', { aux: { model: f.elements.model.value, effort: f.elements.effort.value } });
+    if (by?.value === 'aux') return gPost('/settings', { aux: { cli: f.cli.value, model: f.elements.model.value, effort: f.elements.effort.value } });
     const r = await gPost('/draft', { kind: 'person', hint: f.hint.value }); if (r) toast('AI 在起草,好了会出现在左上角', 2500); return r; });
   gModelPick(f, gp.ov.aux);
   f.addEventListener('click', e => { const x = e.target.closest('[data-edit]'); if (x) gEditPerson(gPerson(x.dataset.edit)); });

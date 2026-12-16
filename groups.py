@@ -44,8 +44,9 @@ MAX_TEXT = 8000
 WORK_TEXT, REPORT_TEXT = 16000, 30000  # 攻坚模式:一份方案 / 一份报告最多多少字
 DEEP_ROUNDS = 10      # 攻坚模式:群主说一次话之后,跟进人最多派几轮活
 PORT = int(os.environ.get("CCNB_PORT", "8765"))
-AUX_DEFAULT = {"model": "claude-sonnet-5-5", "effort": ""}  # AI 起草、QQ 传话、Gemini 出错时代写汇报
+AUX_DEFAULT = {"cli": "claude", "model": "claude-sonnet-5-5", "effort": ""}  # AI 起草、QQ 传话
 CLI_LABEL = {"claude": "Claude", "codex": "Codex", "agy": "Gemini", "dsh": "DeepSeek Harness"}
+NEW_DSH_MEMBER = "new-dsh-member"
 COLORS = ["#c8643a", "#2f7cf6", "#7a5af0", "#2f9e5b", "#c0398b", "#b8912a", "#1b8a9c", "#8a5a3b"]
 SCOPES = ("group", "project", "all")
 # 权限:auto = 用命令行自己的能力(Claude 的 auto 模式、Codex 的 workspace-write 沙箱、agy 的无界面默认);read = 只读;chat = 只聊天和上网
@@ -138,9 +139,9 @@ def _int(v, lo, hi, default):
 def people():
     with _lock:
         ps = _read(PEOPLE, None)
-        if ps is None:  # 第一次用:三个模型各一个,不预设人设
+        if ps is None:  # 第一次用:每种命令行各一个,不预设人设
             ps = [{"id": new_id(), "name": CLI_LABEL[c], "cli": c, "model": "", "effort": "", "access": "auto", "persona": "", "color": COLORS[i]}
-                  for i, c in enumerate(("claude", "codex", "agy"))]
+                  for i, c in enumerate(CLI_LABEL)]
             _write(PEOPLE, ps)
         return ps
 
@@ -482,8 +483,7 @@ def call_as(key, p, system, prompt, schema, **kw):
 
 
 def call_aux(key, system, prompt, schema, **kw):
-    a = aux()
-    return call(key, "claude", a["model"], system, prompt, schema, effort=a["effort"], web=False, **kw)
+    return call_as(key, {**aux(), "access": "chat"}, system, prompt, schema, web=False, **kw)
 
 
 def _call_dsh(key, system, prompt, schema, model, effort, access, cwd, web, records, timeout):
@@ -1045,7 +1045,9 @@ class Group:
 
     def view(self, after=0):
         lead = lead_of(self.d)
-        return {**self.d, **self.summary(), "lead_now": lead and lead["id"], "minutes": self.d.get("minutes", 10), "records": self.d.get("records", "project"), "gate": self.d.get("gate", True),
+        reporter = next(iter(_reporters(self)), None)
+        return {**self.d, **self.summary(), "lead_now": lead and lead["id"], "reporter_now": reporter and reporter["id"],
+                "minutes": self.d.get("minutes", 10), "records": self.d.get("records", "project"), "gate": self.d.get("gate", True),
                 "claude_cap": self.d.get("claude_cap", CLAUDE_CAP), "lead_jobs": self.d.get("lead_jobs", LEAD_JOBS), "spend": _read(SPEND, {}).get(_today(), {}).get(self.id, {}),
                 "consensus": self.d.get("consensus", ""), "outputs": self.d.get("outputs", []), "brief": self.d.get("brief"), "ended": self.d.get("since", 0) > 0 and not self.recent(1), "ai_count": self.ai_count, "error": self.error, "calls": usage_today().get(self.id, 0),
                 "messages": [m for m in self.msgs if m["id"] > after][-400:],
@@ -1322,7 +1324,7 @@ class Group:
             f"- {t['title']}({TASK_LABEL[t['status']]}) {t.get('result', '')[:300]}" for t in self.d["tasks"])
             + "\n\n已登记的产出:\n" + ("\n".join(f"- {o['title']}({'定稿' if o['final'] else '草稿'}):{o['summary']}" for o in self.d.get("outputs") or []) or "(没有)")
             + f"\n\n共识:\n{self.d.get('consensus', '')}\n\n讨论:\n")
-        tries = [_reporter(self)] + [{**q, "access": "chat", "effort": ""} for q in self.members() if q["cli"] == "codex"][:1] + [{"cli": "claude", "name": "Claude", "access": "chat", **aux()}]
+        tries = _reporters(self)
         out, by = None, "程序"
         for q in tries:
             if _claim(self.id, self.d["daily"]):
@@ -1427,9 +1429,8 @@ class Group:
                 self.thinking = lead["id"]
                 _publish({"group": self.id})
                 try:
-                    # 出计划这一步强制只读
-                    # 派活、裁定也只读:动手的活另外派
-                    who = {**lead, "access": "read"} if (first or lead["cli"] == "claude") and lead.get("access", "auto") == "auto" else lead
+                    # 出计划、派活和裁定只读，动手的活另派。
+                    who = {**lead, "access": "read"} if lead.get("access", "auto") == "auto" else lead
                     res, opened, meta = self._ask(who, stop, why, LEAD_SCHEMA, lean=(PLAN_READS if first else LEAN_READS) if lead["cli"] == "claude" else 0)
                 except RuntimeError as e:
                     why_end = f"{lead['name']} 没能接着主导:{str(e)[:160]}"
@@ -1454,8 +1455,7 @@ class Group:
                             self.output_op(b, lead["id"])
                         except (ValueError, OSError) as e:
                             self.post("system", f"产出「{_text(b.get('title'), 80)}」没登记上:{e}")
-                if lead["cli"] == "claude":
-                    todo = self._spare(lead, todo, res.get("next") == "assign" and not first)
+                todo = self._spare(lead, todo, res.get("next") == "assign" and not first)
                 plan = "".join(f"\n- **{q['name']}**:{_text(a.get('title'), 80)}" for q, a in todo)
                 qs = [_text(x, 300) for x in res.get("questions") or [] if _text(x)][:5]
                 nxt = "deliver" if must else res.get("next")
@@ -1498,7 +1498,8 @@ class Group:
     def _spare(self, lead, todo, real):
         """跟进人派给自己的活超过限额就改派给别人(先 Codex),没有别人才自己干。"""
         left = self.d.get("lead_jobs", LEAD_JOBS) - self.jobs
-        other = min((q for q in self.members() if q["cli"] != "claude" and q.get("access", "auto") != "chat"), key=lambda q: q["cli"] != "codex", default=None)
+        other = min((q for q in self.members() if q["id"] != lead["id"] and q.get("access", "auto") != "chat"),
+                    key=lambda q: (q["cli"] == "claude", q["cli"] != "codex"), default=None)
         out = []
         for q, a in todo:
             if q["id"] == lead["id"]:
@@ -1556,8 +1557,8 @@ class Group:
 
     def _deliver(self, stop, outline):
         """汇报人写长报告 → 另外最多两人挑错 → 改一版 → 存成文件。"""
-        p = _reporter(self)
-        who = person(p["id"]) if p["id"] else p
+        reporters = _reporters(self)
+        who = reporters[0]
         since = self.d.get("since", 0)
         topic = [m for m in self.msgs if m["id"] > since and m["from"] != "system" and not m.get("old")]
         links = {}
@@ -1577,9 +1578,9 @@ class Group:
                 raise ValueError(limit + ",先停下。")
             return call_as(self.id, q, rule + extra, prompt, schema, web=False, timeout=self.d.get("minutes", 10) * 60)[0]
         note, writer, d = "", who, None
-        self.thinking = p["id"]
-        _publish({"group": self.id})
-        for q in [who] + ([lead_of(self.d)] if lead_of(self.d)["id"] != p["id"] else []):
+        for q in reporters:
+            self.thinking = q["id"]
+            _publish({"group": self.id})
             try:
                 d = ask(q, base + "\n\n写完整报告。篇幅听群主的(要一页就一页以内);没说就 1500~4000 字,不堆砌、不复述过程。", LONG_SCHEMA)
                 if _text(d.get("report")):
@@ -1931,11 +1932,35 @@ def group(gid):
 
 
 def _members(v):
-    ids = {p["id"] for p in people()}
-    out = list(dict.fromkeys(x for x in v or [] if x in ids))
+    roster = people()
+    ids = {p["id"] for p in roster}
+    requested = v or []
+    dsh_id, new_person = None, None
+    if NEW_DSH_MEMBER in requested:
+        selected = next((p for p in roster if p["cli"] == "dsh"), None)
+        if selected is None:
+            names = {p["name"].casefold() for p in roster}
+            name, suffix = "DeepSeek", 2
+            while name.casefold() in names:
+                name, suffix = f"DeepSeek{suffix}", suffix + 1
+            selected = new_person = {"id": new_id(), **_clean_person({"name": name, "cli": "dsh"})}
+            ids.add(selected["id"])
+        dsh_id = selected["id"]
+    resolved = (dsh_id if value == NEW_DSH_MEMBER else value for value in requested)
+    out = list(dict.fromkeys(x for x in resolved if x in ids))
     if not 1 <= len(out) <= 8:
         raise ValueError("群成员要 1~8 个")
-    return out
+    return out, dsh_id, new_person
+
+
+def _group_roles(body, current, members, dsh_id):
+    roles = {}
+    for name in ("lead", "reporter"):
+        selected = body.get(name, current.get(name))
+        if selected == NEW_DSH_MEMBER:
+            selected = dsh_id
+        roles[name] = selected if selected in members else None
+    return roles
 
 
 def _tasks(v, members, old=()):
@@ -1965,19 +1990,21 @@ def create_group(b):
     cwd, name = _cwd(b.get("cwd")), _text(b.get("name"), 40)
     if not name:
         raise ValueError("群要有名字")
-    members = _members(b.get("members"))
     gid = new_id()
-    rep = b.get("reporter")
-    d = {"id": gid, "name": name, "cwd": cwd, "goal": _text(b.get("goal"), 3000), "notes": _text(b.get("notes"), 3000), "members": members,
-         "tasks": _tasks(b.get("tasks"), members), "files": _files(b.get("files"), cwd), "cap": _int(b.get("cap"), 0, 1000, 12),
-         "daily": _int(b.get("daily"), 1, DAILY_MAX, 120), "minutes": _int(b.get("minutes"), 1, 120, 10), "accept": "me" if b.get("accept") == "me" else "lead",
-         "mode": "deep" if b.get("mode") == "deep" else "chat", "gate": b.get("gate") is not False, "deep": "new",
-         "records": b.get("records") if b.get("records") in SCOPE_LABEL else "project",
-         "lead": b.get("lead") if b.get("lead") in members else None, "reporter": rep if rep in members else None, "created": time.time()}
     with _lock:
+        members, dsh_id, new_person = _members(b.get("members"))
+        d = {"id": gid, "name": name, "cwd": cwd, "goal": _text(b.get("goal"), 3000), "notes": _text(b.get("notes"), 3000), "members": members,
+             "tasks": _tasks(b.get("tasks"), members), "files": _files(b.get("files"), cwd), "cap": _int(b.get("cap"), 0, 1000, 12),
+             "daily": _int(b.get("daily"), 1, DAILY_MAX, 120), "minutes": _int(b.get("minutes"), 1, 120, 10), "accept": "me" if b.get("accept") == "me" else "lead",
+             "mode": "deep" if b.get("mode") == "deep" else "chat", "gate": b.get("gate") is not False, "deep": "new",
+             "records": b.get("records") if b.get("records") in SCOPE_LABEL else "project",
+             **_group_roles(b, {}, members, dsh_id), "created": time.time()}
+        if new_person:
+            _write(PEOPLE, people() + [new_person])
         all_groups()
-        g = _groups[gid] = Group(gid, d)
+        g = Group(gid, d)
         g.save()
+        _groups[gid] = g
     _publish({"groups": True})
     return g
 
@@ -1985,13 +2012,14 @@ def create_group(b):
 def update_group(g, b):
     with _lock:
         d = dict(g.d)
+        dsh_id, new_person = None, None
         if "name" in b:
             d["name"] = _text(b["name"], 40) or d["name"]
         for k in ("goal", "notes", "consensus"):
             if k in b:
                 d[k] = _text(b[k], 3000)
         if "members" in b:
-            d["members"] = _members(b["members"])
+            d["members"], dsh_id, new_person = _members(b["members"])
         if "tasks" in b:
             d["tasks"] = _tasks(b["tasks"], d["members"], g.d["tasks"])
         if "files" in b:
@@ -2016,12 +2044,9 @@ def update_group(g, b):
             d["gate"] = bool(b["gate"])
         if b.get("records") in SCOPE_LABEL:
             d["records"] = b["records"]
-        if "lead" in b:
-            d["lead"] = b["lead"] if b["lead"] in d["members"] else None
-        if "reporter" in b:
-            d["reporter"] = b["reporter"]
-        if d.get("reporter") not in d["members"]:
-            d["reporter"] = None
+        d.update(_group_roles(b, d, d["members"], dsh_id))
+        if new_person:
+            _write(PEOPLE, people() + [new_person])
         for x in d["members"]:  # 新进群的人:以前的聊天当背景看,不逐条回应
             g.seen.setdefault(x, g.last_id) if g.seen else None
         g.d = d
@@ -2043,14 +2068,18 @@ def delete_group(g):
 
 # ---------------------------------------------------------------- 汇报
 
-def _reporter(g):
-    """写汇报的人:群里指定的 → 群里的 Gemini → 直接用 agy。没有对应人物时 id 为 None。"""
-    p = person(g.d.get("reporter") or "") or next((x for x in g.members() if x["cli"] == "agy"), None)
-    return p or {"id": None, "name": CLI_LABEL["agy"], "cli": "agy", "model": "", "effort": ""}
+def _reporters(g):
+    """汇报人及后备人选均来自这个群，优先用明确指定的人。"""
+    members = g.members()
+    lead = lead_of(g.d)
+    primary = next((p for p in members if p["id"] == g.d.get("reporter")), None)
+    primary = primary or next((p for p in members if p["cli"] == "agy"), None) or lead
+    ordered = [primary, lead, *(p for p in members if p["cli"] == "codex"), *members]
+    return list({p["id"]: p for p in ordered if p}.values())
 
 
 def make_report(g, since=None, until=None):
-    """让 Gemini(或指定的人)写汇报;它出错时由 Claude 代写并注明。返回消息。"""
+    """让汇报人写汇报;它出错时由其他群成员代写并注明。返回消息。"""
     with _lock:
         if g.reporting:
             raise ValueError("正在写汇报")
@@ -2076,7 +2105,8 @@ def _make_report(g, since, until):
         for x in m.get("links") or []:
             k = _norm(x["url"])
             links[k] = {"url": x["url"], "opened": x["opened"] or links.get(k, {}).get("opened", False)}
-    p = _reporter(g)
+    tries = _reporters(g)
+    p = tries[0]
     who = p["name"]
     system = (f"你是 {who},替群聊「{g.d['name']}」向群主汇报。用简体中文,口语、简洁,400 字以内;不用 Markdown、表格、LaTeX(会发到 QQ)。"
               "先说结论,再说分歧和没弄清的,最后说要群主决定什么。只依据聊天记录,不要上网、不要用工具、不要编造。"
@@ -2086,7 +2116,6 @@ def _make_report(g, since, until):
         "任务:\n" + "\n".join(f"- {t['title']}({TASK_LABEL[t['status']]})" + (f":{t['result'][:200]}" if t.get("result") else "") for t in g.d["tasks"]) + "\n\n" if g.d["tasks"] else "") + \
         "聊天记录:\n" + fmt_messages(msgs, 30000)
     note, text = "", ""
-    tries = [p] + ([{"cli": "claude", **aux()}] if p["cli"] != "claude" else [])
     for i, by in enumerate(tries):
         limit = _claim(g.id)
         if limit:
@@ -2098,7 +2127,7 @@ def _make_report(g, since, until):
             text = _text(res.get("report"), 3000)
             if text:
                 if i:
-                    note = f"({who} 出错,由 Claude 代写)\n"
+                    note = f"({who} 出错,由 {by['name']} 代写)\n"
                 break
         except RuntimeError as e:
             if rgen != g.rgen:
@@ -2110,10 +2139,9 @@ def _make_report(g, since, until):
     bad = [u for u in urls_in(text) if not links.get(_norm(u), {}).get("opened")]
     if bad:
         text += "\n\n〔程序核对〕以下链接没有成员打开过原页面:\n" + "\n".join(bad)
-    by = "Claude" if note else who
     if rgen != g.rgen:
         raise ValueError("被终止了")
-    return g.post(p["id"] if p["id"] and not note else "system", note + text, kind="report", name=by, old=until is not None,
+    return g.post(by["id"], note + text, kind="report", name=by["name"], old=until is not None,
                   links=[links.get(_norm(u), {"url": u, "opened": False}) for u in urls_in(text)])
 
 
@@ -2425,8 +2453,10 @@ def http_post(path, b):
         n = _int(b.get("daily_total"), 1, DAILY_MAX, daily_total())
         new = {"daily_total": n}
         if "aux" in b:
-            c = _clean_person({"name": "x", "cli": "claude", **{k: b["aux"].get(k, "") for k in ("model", "effort")}})
-            new["aux"] = {"model": c["model"] or AUX_DEFAULT["model"], "effort": c["effort"]}
+            opts = b["aux"]
+            c = _clean_person({"name": "x", "cli": opts.get("cli", aux()["cli"]),
+                               **{k: opts.get(k, "") for k in ("model", "effort")}})
+            new["aux"] = {k: c[k] for k in ("cli", "model", "effort")}
         _edit(SETTINGS, {}, lambda s: s.update(new))
         _publish({"groups": True})
         return {"daily_total": n}
@@ -2500,6 +2530,11 @@ def http_post(path, b):
             raise ValueError("QQ 机器人没有配置")
         _qq["text"](report_text(g, x))
     return {"ok": True}
+
+
+def active_pids():
+    with _lock:
+        return {p.pid for ps in _procs.values() for p in ps if p.poll() is None}
 
 
 def shutdown():
