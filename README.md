@@ -5,7 +5,7 @@
 
 - [一、快速上手](#一快速上手)
 - [二、QQ 机器人(可选)](#二qq-机器人可选)
-- [三、桌面客户端(Windows / macOS)](#三桌面客户端windows--macos)
+- [三、客户端(Windows / macOS / Android)](#三客户端windows--macos--android)
 - [四、版本与更新](#四版本与更新)
 - [五、详细配置与自定义](#五详细配置与自定义)
 
@@ -177,7 +177,9 @@ cd ~/projects/MeowNotebook && ./install.sh     # 卸载: ./install.sh --uninstal
 
 ---
 
-## 三、桌面客户端(Windows / macOS)
+## 三、客户端(Windows / macOS / Android)
+
+### Windows 和 macOS
 
 网站跑在服务器上(Linux / macOS,装好本项目)。桌面客户端只是一个很薄的壳:**登录界面填服务器的 SSH 信息,
 它按你列出的规则做端口转发(和 `ssh -L` 一样),然后打开转发过来的网站**。网页由服务器提供,
@@ -222,6 +224,36 @@ macOS 包同样没有苹果开发者签名:第一次打开在"访达"里**右键
 自己构建:装好 Rust 和 Node.js,`cd app && npm ci && npm run build`(开发版 `npm run build:dev`)。
 Windows 只能在 Windows 上打包,macOS 只能在 macOS 上打包;平时由 GitHub Actions 自动构建(见下一节)。
 
+### Android
+
+Android 客户端支持 **ARM64 手机和平板**，最低 Android 7.0，建议使用最新的 Android System WebView。
+网站仍在服务器上运行。服务器先启动 `ccweb`，手机上填写 SSH 主机、端口和用户名，用密码或系统文件选择器选取的私钥登录。
+首次连接时请核对主机指纹。默认不保存凭据，勾选“记住”并成功登录后，应用会使用 Android Keystore 中的密钥加密保存凭据。
+取消勾选并保存，或删除连接，就会清除对应的凭据。
+
+- SSH 默认将手机的 `localhost:8765` 转到服务器的 `127.0.0.1:8765`，支持添加转发和自动转发。手机上其他应用也能访问这些本机端口，使用结束后请断开。
+- 打开网页侧栏底部的 **服务器连接与端口转发** 可查看端口、切换服务器或断开。系统返回键先回退站内页面，再回到连接管理页。更新服务器上的 `static/` 后才会出现侧栏入口。
+- SSH 连接期间运行前台服务，切到其他应用可以继续转发。系统省电策略、网络变化或从最近任务中划掉应用都可能中断连接。
+- 也可直接打开 HTTPS 网站。明文 HTTP 只允许手机本机的 `localhost` 和 `127.0.0.1`。访问局域网时，按系统提示授权。
+- 从 [Releases](https://github.com/MiaowFisherSpeaker/MeowNotebook/releases) 下载已签名的 `*_arm64-v8a.apk`，用同一通道的新 APK 覆盖安装更新。正式版、开发版和临时测试版使用不同包名。
+
+**本地构建**需要 Node.js 22、Rust、JDK 21 和 Android SDK 命令行工具。配置好 `JAVA_HOME`、`ANDROID_HOME` 后，在 Linux 上运行以下命令。
+
+```bash
+sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;27.3.13750724"
+export NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+rustup target add aarch64-linux-android
+cd app
+npm ci
+npm run android:init
+v="$(cat ../VERSION)-test.1"
+npm run android:apk -- --config "{\"version\":\"$v\"}"
+bash android/sign.sh "$v"
+```
+
+安装包和 SHA-256 校验和保存在 `app/src-tauri/target/android/`。修改原生界面或服务时编辑 `app/android/`，然后重新运行 `npm run android:init`。
+`src-tauri/gen/` 下的 Gradle 工程由脚本生成。每次测试签名都会生成新的临时密钥，安装另一份测试版前需要先卸载旧测试版，原有测试版的连接配置会随之清除。
+
 ---
 
 ## 四、版本与更新
@@ -237,11 +269,16 @@ Windows 只能在 Windows 上打包,macOS 只能在 macOS 上打包;平时由 Gi
 
   ```bash
   python3 scripts/release.py 1.2.0       # 改各处版本号、写 CHANGELOG.md、提交并打 tag(不推送)
-  git push && git push origin v1.2.0     # 推送后 GitHub Actions 构建 exe / dmg 并发布 Release
+  git push && git push origin v1.2.0     # 推送后 GitHub Actions 构建 exe / dmg / APK 并发布 Release
   ```
 
-  开发版客户端:GitHub 上 Actions → 桌面客户端 → Run workflow,发布到预发布 `app-dev`。
-  第一次使用前,在仓库 Settings → Secrets 里加 `TAURI_SIGNING_PRIVATE_KEY`(客户端更新包的签名私钥)。
+  开发版客户端:GitHub 上 Actions → 客户端（Windows / macOS / Android）→ Run workflow,发布到预发布 `app-dev`。
+  桌面端更新包使用仓库 Secret `TAURI_SIGNING_PRIVATE_KEY`，如有口令还需 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+
+  **Android 签名**使用独立的[应用签名密钥库](https://v2.tauri.app/distribute/sign/android/)。请离线备份并持续使用同一把密钥。
+  在仓库 Settings → Secrets and variables → Actions 添加 `ANDROID_KEYSTORE_BASE64`（密钥库文件的 Base64）、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEYSTORE_PASSWORD`。
+  若密钥口令与密钥库口令不同，再添加 `ANDROID_KEY_PASSWORD`。签名成功后 APK 和校验和随桌面端一起上传 Release。
+  未配置 `ANDROID_KEYSTORE_BASE64` 时，只在该次 Actions 运行的 **Artifacts → android-arm64** 提供可安装的临时测试版。
 
 ---
 
@@ -368,7 +405,7 @@ python3 ccnb.py qq probe           # QQ 机器人排查
 **图片与文件**
 
 - 你粘贴的图片显示在问题下方;cc 查看过的图片折叠在回答下方。Markdown 里引用的本地位图会直接显示(不放 SVG)。
-- 侧栏"文件"标签:只读浏览目录,预览 Markdown(渲染公式)、代码、图片和 PDF。PDF 在 Notebook 内逐页预览。对话里的文件路径可以点击打开并定位到行。
+- 侧栏"文件"标签:只读浏览目录,预览 Markdown(渲染公式)、代码、图片和 PDF。PDF 可在 Notebook 内连续上下滚动,也可以用「上一页」「下一页」翻页。只渲染可见页和相邻页。对话里的文件路径可以点击打开并定位到行。
   只读,原始文件一律以纯文本 + CSP sandbox 返回,HTML/SVG 不会在本站执行。
 
 **安全**
@@ -393,7 +430,7 @@ python3 ccnb.py qq probe           # QQ 机器人排查
 | `quota.py` | 悬浮球里三个 agent 的额度(用它们自己的命令查,不耗 token) |
 | `hook.py` | 挂在 `cc` 启动的进程上的 hook,记录终端当前所在会话 |
 | `updater.py` | 版本号与网站自身的更新(检查、快进、重启) |
-| `app/` | 桌面客户端(Tauri):`ui/` 登录界面,`src-tauri/src/tunnel.rs` SSH 端口转发 |
+| `app/` | 桌面和 Android 客户端(Tauri)，`android/` 安卓端原生代码，`ui/` 登录界面,`src-tauri/src/tunnel.rs` SSH 端口转发 |
 | `scripts/release.py` | 发布新版本:统一版本号、CHANGELOG、打 tag |
 | `static/` | 前端(原生 JS;marked、DOMPurify、KaTeX、xterm.js、highlight.js、字体都在 `static/vendor/`,离线可用) |
 | `skill/qa-notes/` | `/qa-notes` 的整理规则 |

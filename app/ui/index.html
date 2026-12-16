@@ -132,13 +132,53 @@ h3 small { font-weight: 400; color: var(--muted); font-size: 12px; }
 .imp .ad { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .imp .note { color: var(--warn); font-size: 12px; }
 .imp .dup { color: var(--muted); font-size: 11.5px; }
-@media (max-width: 700px) { .list { display: none; } }
+#list-toggle { display: none; }
+input[type=file]::file-selector-button { color: var(--accent); background: none; border: 0; padding: 3px 10px 3px 0; }
+.modal .box, .live-card { overflow-y: auto; overflow-wrap: anywhere; }
+.live-card { max-height: 32%; }
+.form h2 { overflow-wrap: anywhere; }
+@media (max-width: 860px) {
+  .shell { width: 100%; height: 100%; border: 0; border-radius: 0; flex-direction: column; }
+  .list { width: 100%; border: 0; border-bottom: 1px solid var(--line); }
+  .brand { padding: 10px 16px; }
+  #list-toggle { display: block; margin-left: auto; min-height: 40px; padding: 6px 12px; }
+  .list:not(.open) > :not(.brand), .list.open + .right { display: none; }
+  .list.open { flex: 1; min-height: 0; overflow-y: auto; }
+  .profiles { flex: 1 0 auto; }
+  .foot label { min-height: 32px; }
+  .right { min-height: 0; }
+  .form { padding: 16px; }
+  .form .hint { margin-bottom: 10px; }
+  .form h3 { flex-wrap: wrap; gap: 2px 8px; }
+  .grid { grid-template-columns: minmax(0, 1fr) 84px; }
+  .f, .fw-row input { min-width: 0; }
+  .seg button { padding: 7px 12px; }
+  .chk { min-height: 34px; }
+  .fw-row { grid-template-columns: 1fr 14px 1.8fr 6px 1fr 26px; gap: 3px; padding: 8px 6px; }
+  .fw-row input.in { padding: 8px 4px; }
+  .fw-row > :first-child, .fw-row.head > :nth-child(4) { display: none; }
+  .fw-row.head::before { content: '远端地址'; grid-column: 3; grid-row: 1; }
+  .fw-add { min-height: 42px; }
+  .cmd { display: none; }
+  .bar { padding: 8px 16px 12px; }
+  .bar .btn { min-height: 44px; padding-inline: 12px; }
+  .bar .primary { flex: 1; }
+  .bar .sp, .msg:empty { display: none; }
+  .msg { max-height: 18vh; overflow: auto; }
+  .live-card { margin: 10px 12px 0; padding: 8px; }
+  .live-card .top { gap: 5px; }
+  .live-card li { flex-wrap: wrap; }
+  .modal .box { padding: 14px; }
+  .modal .acts { flex-wrap: wrap; }
+}
 </style>
 </head>
 <body>
 <div class="shell">
   <aside class="list">
-    <div class="brand"><img src="icon.png" alt=""><div><b>MeowNotebook</b><small id="chan">桌面客户端</small></div></div>
+    <div class="brand"><img src="icon.png" alt=""><div><b>MeowNotebook</b><small id="chan"></small></div>
+      <button type="button" class="btn" id="list-toggle" aria-expanded="false" aria-controls="profiles">连接列表</button>
+    </div>
     <div class="profiles" id="profiles"></div>
     <div class="side-btns">
       <button class="add" id="add">+ 新建连接</button>
@@ -155,7 +195,7 @@ h3 small { font-weight: 400; color: var(--muted); font-size: 12px; }
     <div class="live-card" id="live" hidden></div>
     <form class="form" id="form" autocomplete="off">
       <h2 id="f-title">新建连接</h2>
-      <p class="hint">用 SSH 登录服务器,把下面列出的端口转发到本机(和 <code>ssh -L</code> 一样),然后打开第一条"网页"转发过来的网站。</p>
+      <p class="hint" id="intro">用 SSH 登录服务器,把下面列出的端口转发到本机(和 <code>ssh -L</code> 一样),然后打开第一条"网页"转发过来的网站。</p>
       <div class="seg" id="kind">
         <button type="button" data-v="ssh" class="on">SSH 服务器</button>
         <button type="button" data-v="direct">直接打开网址</button>
@@ -172,11 +212,14 @@ h3 small { font-weight: 400; color: var(--muted); font-size: 12px; }
               <button type="button" data-v="key">私钥</button>
             </div>
           </div>
-          <div class="f full" id="key-row" hidden><label>私钥文件</label><input class="in" id="key-path" placeholder="留空 = 用 ~/.ssh 下默认的私钥(id_ed25519 / id_ecdsa / id_rsa)" spellcheck="false"></div>
+          <div class="f full" id="key-row" hidden><label id="key-label">私钥文件</label>
+            <input class="in" id="key-path" placeholder="留空 = 用 ~/.ssh 下默认的私钥(id_ed25519 / id_ecdsa / id_rsa)" spellcheck="false">
+            <input class="in" id="key-file" type="file" aria-label="选择 SSH 私钥文件" hidden>
+          </div>
           <div class="f full">
             <label id="secret-label">密码</label>
             <input class="in" id="secret" type="password">
-            <label class="chk"><input type="checkbox" id="remember"> 记住(存进系统钥匙串,不写进配置文件)</label>
+            <label class="chk"><input type="checkbox" id="remember"> <span id="remember-label">记住(存进系统钥匙串,不写进配置文件)</span></label>
           </div>
         </div>
         <h3>端口转发 <small>本机端口 → 经服务器访问的地址;第一条是网页</small></h3>
@@ -228,17 +271,35 @@ const manual = new URLSearchParams(location.search).has('manual');
 const WEB = { local: 8765, remote_host: '127.0.0.1', remote: 8765 };
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+function toggleList(open) {
+  $('.list').classList.toggle('open', open);
+  $('#list-toggle').setAttribute('aria-expanded', String(open));
+  $('#list-toggle').textContent = open ? '返回' : '连接列表';
+}
+$('#list-toggle').onclick = () => !st.busy && toggleList(!$('.list').classList.contains('open'));
 function seg(el, v) { el.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === v)); }
-function setKind(v) { st.kind = v; seg($('#kind'), v); $('#ssh-fields').hidden = v !== 'ssh'; $('#direct-fields').hidden = v !== 'direct'; }
+function setKind(v) {
+  st.kind = v; seg($('#kind'), v);
+  $('#intro').hidden = $('#ssh-fields').hidden = v !== 'ssh';
+  $('#direct-fields').hidden = v !== 'direct';
+}
 function setAuth(v) {
   st.auth = v; seg($('#auth'), v); $('#key-row').hidden = v !== 'key';
   $('#secret-label').textContent = v === 'key' ? '私钥口令(没有就留空)' : '密码';
   secretHint(); renderCmd();
 }
 function secretHint() {
-  const saved = st.cur && st.hasSecret.has(st.cur.id);
+  const saved = st.cur && st.hasSecret.has(st.cur.id) && st.auth === st.cur.auth && !$('#key-file').files.length &&
+    (!st.android || ($('#host').value.trim() === st.cur.host && +$('#port').value === st.cur.port && $('#user').value.trim() === st.cur.user));
+  if (st.android) {
+    $('#key-label').textContent = saved ? '已保存私钥，可选择新文件替换' : '私钥文件';
+    $('#remember-label').textContent = (st.auth === 'key' ? '记住私钥和口令' : '记住密码') + '（设备加密保存）';
+    $('#secret').placeholder = saved ? '已加密保存，留空即可' : '';
+    return;
+  }
   $('#secret').placeholder = saved ? '已保存在钥匙串,留空即可' : '';
 }
+$('#key-file').addEventListener('change', () => { $('#secret').value = ''; secretHint(); });
 function msg(text, cls = '') { const m = $('#msg'); m.className = 'msg ' + cls; m.innerHTML = text; }
 
 // ---------- 端口转发表 ----------
@@ -277,7 +338,7 @@ function renderCmd() {
   const key = st.auth === 'key' && $('#key-path').value.trim() ? ` -i ${esc($('#key-path').value.trim())}` : '';
   $('#cmd').innerHTML = `等价于:ssh -N ${L}${key}${port !== 22 ? ' -p ' + port : ''} ${esc(user ? user + '@' : '')}${esc(host)}`;
 }
-['#host', '#user', '#port', '#key-path'].forEach(s => $(s).addEventListener('input', renderCmd));
+['#host', '#user', '#port', '#key-path'].forEach(s => $(s).addEventListener('input', () => { renderCmd(); secretHint(); }));
 
 // ---------- 列表与表单 ----------
 function renderList() {
@@ -287,11 +348,14 @@ function renderList() {
     return `<button type="button" class="pf ${st.cur?.id === p.id ? 'on' : ''}" data-id="${esc(p.id)}">
       <span class="av">${esc((p.name || p.host || '?').trim().slice(0, 1).toUpperCase())}${live}</span>
       <span class="tx"><div class="nm">${esc(p.name || p.host || p.url)}</div><div class="ad">${esc(addr)}</div></span></button>`;
-  }).join('') || '<p style="color:var(--muted);font-size:12.5px;padding:6px 10px">还没有保存的连接。新建一个,或者从 VS Code 的 SSH 配置导入。</p>';
+  }).join('') || '<p style="color:var(--muted);font-size:12.5px;padding:6px 10px">还没有保存的连接。</p>';
 }
 function fill(p) {
+  toggleList(false);
+  $('#form').scrollTop = 0;
+  $('#key-file').value = '';
   st.cur = p || null;
-  p = p || { kind: 'ssh', port: 22, auth: 'password', forwards: [{ ...WEB }], url: 'http://localhost:8765/', remember: true };
+  p = p || { kind: 'ssh', port: 22, auth: 'password', forwards: [{ ...WEB }], url: 'http://localhost:8765/', remember: !st.android };
   $('#f-title').textContent = st.cur ? (p.name || p.host || '连接') : '新建连接';
   setKind(p.kind || 'ssh');
   $('#name').value = p.name || ''; $('#d-name').value = p.name || '';
@@ -334,27 +398,33 @@ async function save() {
   if (bad) { msg(bad, 'err'); return null; }
   let saved;
   try { saved = await invoke('save_profile', { profile: p }); } catch (e) { msg(esc(e), 'err'); return null; }
+  if (st.android && st.cur && (!p.remember || ['kind', 'host', 'port', 'user', 'auth'].some(k => p[k] !== st.cur[k]))) {
+    st.hasSecret.delete(p.id);
+  }
   const i = st.profiles.findIndex(x => x.id === saved.id);
   if (i >= 0) st.profiles[i] = saved; else st.profiles.push(saved);
-  st.cur = saved; renderList(); $('#del').hidden = false; $('#f-title').textContent = saved.name || saved.host || '连接';
+  st.cur = saved; secretHint(); renderList(); $('#del').hidden = false; $('#f-title').textContent = saved.name || saved.host || '连接';
   return saved;
 }
 
 // ---------- 连接 ----------
 async function connect(p, secret, trust) {
-  st.busy = true; $('#go').disabled = true;
+  st.busy = true; $('#go').disabled = $('#save').disabled = $('#del').disabled = true;
   msg(`<span class="spin"></span>正在连接 ${esc(p.kind === 'direct' ? p.url : p.host)}…`, 'busy');
   try {
-    const url = await invoke('connect', { id: p.id, secret: secret || null, trust: trust || null });
+    const file = st.android && p.kind === 'ssh' && p.auth === 'key' && $('#key-file').files[0];
+    if (file && (file.size > 256 * 1024 || !file.size)) throw new Error('请选择有效的 SSH 私钥文件（最大 256 KB）');
+    const privateKey = file ? await file.text() : null;
+    const url = await invoke('connect', { id: p.id, secret: secret || null, trust: trust || null, privateKey });
     msg('已连接,正在打开…', 'ok');
     location.replace(url);
   } catch (e) {
-    st.busy = false; $('#go').disabled = false;
+    st.busy = false; $('#go').disabled = $('#save').disabled = $('#del').disabled = false;
     const code = e?.code, text = e?.message || String(e);
     if (code === 'unknown_host' || code === 'host_key_changed') return askTrust(p, secret, e);
     if (code === 'need_secret') { msg('请输入密码', 'err'); $('#secret').focus(); return; }
     if (code === 'auth') $('#secret').value = '';
-    if (code === 'web_down') await refreshActive();
+    await refreshActive();
     msg(esc(text), 'err');
   }
 }
@@ -374,7 +444,7 @@ function askTrust(p, secret, e) {
 // ---------- 当前连接 ----------
 async function refreshActive() {
   const s = await invoke('get_state');
-  st.active = s.active; renderActive(); renderList();
+  st.active = s.active; st.hasSecret = new Set(s.has_secret); secretHint(); renderActive(); renderList();
 }
 function renderActive() {
   const a = st.active, el = $('#live');
@@ -390,7 +460,10 @@ function renderActive() {
   $('#live-off').onclick = async () => { await invoke('disconnect'); await refreshActive(); msg('已断开,本机端口已释放', ''); };
 }
 $('#live').addEventListener('click', e => {
-  const a = e.target.closest('[data-open]'); if (a) window.open(a.dataset.open);  // 交给系统浏览器
+  const a = e.target.closest('[data-open]');
+  if (!a) return;
+  if (st.android) location.href = a.dataset.open;
+  else window.open(a.dataset.open);  // 交给系统浏览器
 });
 
 // ---------- 从 VS Code / SSH 配置导入 ----------
@@ -437,14 +510,15 @@ $('#add').addEventListener('click', () => !st.busy && fill(null));
 $('#save').addEventListener('click', async () => { if (await save()) msg('已保存' + (st.active?.id === st.cur?.id ? ',重新连接后生效' : ''), 'ok'); });
 $('#del').addEventListener('click', async () => {
   if (!st.cur || !confirm(`删除连接「${st.cur.name || st.cur.host}」?`)) return;
-  await invoke('delete_profile', { id: st.cur.id });
+  try { await invoke('delete_profile', { id: st.cur.id }); } catch (e) { msg(esc(e), 'err'); return; }
   st.profiles = st.profiles.filter(p => p.id !== st.cur.id);
   fill(st.profiles[0] || null);
 });
 $('#form').addEventListener('submit', async e => {
   e.preventDefault(); if (st.busy) return;
-  const secret = $('#secret').value;
-  const p = await save(); if (!p) return;
+  st.busy = true;
+  const secret = st.kind === 'ssh' ? $('#secret').value : null;
+  const p = await save(); if (!p) { st.busy = false; return; }
   connect(p, secret);
 });
 $('#auto-connect').addEventListener('change', e => invoke('set_options', { autoConnect: e.target.checked }));
@@ -453,15 +527,26 @@ $('#auto-update').addEventListener('change', e => invoke('set_options', { autoUp
 
 (async () => {
   const s = await invoke('get_state');
+  st.android = !!s.android;
+  if (st.android) {
+    $('#import').hidden = $('#auto-update').closest('label').hidden = $('#key-path').hidden = true;
+    $('#key-file').hidden = false;
+    $('#intro').textContent = '通过 SSH 连接服务器。端口转发期间，本机其他应用也能访问这些端口。';
+    $('#direct-fields .hint').textContent = '使用 HTTPS 网址，或填写手机本机的回环地址，例如 http://localhost:8765/。';
+    $('#d-name').placeholder = '例如：我的服务器';
+    $('#host').placeholder = 'IP 地址或域名';
+    for (const field of ['#host', '#user', '#url']) $(field).setAttribute('autocapitalize', 'none');
+  }
   st.profiles = s.profiles; st.hasSecret = new Set(s.has_secret); st.active = s.active;
-  $('#ver').textContent = `版本 ${s.version}` + (s.channel === 'dev' ? ' · 开发版' : '');
-  $('#chan').textContent = s.channel === 'dev' ? '桌面客户端 · 开发版' : '桌面客户端';
+  const variant = s.channel === 'dev' ? ' · 开发版' : s.channel === 'test' ? ' · 测试版' : '';
+  $('#ver').textContent = `版本 ${s.version}` + variant;
+  $('#chan').textContent = (st.android ? 'Android' : '桌面客户端') + variant;
   $('#auto-connect').checked = s.auto_connect; $('#auto-update').checked = s.auto_update; $('#auto-forward').checked = s.auto_forward;
   const last = s.profiles.find(p => p.id === (s.active?.id || s.last));
   fill(last || s.profiles[0] || null);
   renderActive();
   // 自动连接:上次那台,而且不需要现输密码(私钥、或密码已存进钥匙串)、指纹确认过
-  const ready = last && (last.kind === 'direct' || ((last.auth === 'key' || st.hasSecret.has(last.id)) && last.fingerprint));
+  const ready = last && (last.kind === 'direct' || (((!st.android && last.auth === 'key') || st.hasSecret.has(last.id)) && last.fingerprint));
   if (s.auto_connect && ready && !manual && !s.active) connect(last);
 })();
 </script>

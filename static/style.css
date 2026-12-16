@@ -316,6 +316,10 @@ details.proc .md { opacity: .85; }
   /* 抽屉:最宽 300px、不超过屏宽 80%,盖在内容上,点遮罩收起;100dvh:手机浏览器地址栏收放时不被裁掉底部 */
   #z-left { position: fixed; z-index: 8; left: 0; top: 0; width: min(300px, 80vw); height: 100dvh; box-shadow: 4px 0 18px rgba(0,0,0,.18); }
   #z-left .zsplit { display: none; }
+  #z-left .zhead { height: 44px; padding: 0 4px; }
+  #z-left .ztab { flex: 1; justify-content: center; height: 34px; padding: 0 2px; white-space: nowrap; touch-action: manipulation; }
+  #z-left .ztab .i, #z-left .zinfo, #z-left .zhead .sp { display: none; }
+  #z-left .zbtn { width: 32px; height: 36px; }
   body.side-hidden #z-left { display: none; }
   #side-mask { position: fixed; inset: 0; z-index: 7; background: rgba(0,0,0,.35); display: block; }
   body.side-hidden #side-mask { display: none; }
@@ -466,10 +470,17 @@ a.btn { font-size: 13px; border: 1px solid var(--line); background: var(--card);
   padding: 3px 10px; text-decoration: none; }
 a.btn:hover { border-color: var(--accent); color: var(--accent); }
 .fview-img { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; }
-.pdf-nav { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 4px 0 14px; color: var(--muted); }
+#content:has(> #article > .pdf-preview) { padding-top: 0; justify-content: center; }
+.pdf-nav { position: sticky; top: var(--top-h, 0px); z-index: 1; background: var(--bg); padding: 8px 0 12px;
+  display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pdf-nav button { padding: 4px 10px; }
-.pdf-page:not([hidden]) { display: block; box-sizing: border-box; max-width: 100%; height: auto; margin: auto; background: #fff;
-  border: 1px solid var(--line); border-radius: 8px; }
+.pdf-nav button:disabled { opacity: .5; pointer-events: none; }
+.pdf-sheet { position: relative; width: 100%; max-width: var(--pdf-width); aspect-ratio: var(--pdf-ratio); margin: 0 auto;
+  overflow: hidden; background: var(--card); color: var(--muted); display: grid; place-items: center;
+  outline: 1px solid var(--line); outline-offset: -1px; border-radius: 6px; }
+.pdf-sheet + .pdf-sheet { margin-top: 16px; }
+.pdf-sheet:empty::before { content: "正在载入第 " attr(data-page) " 页…"; }
+.pdf-page { position: absolute; inset: 0; width: 100%; height: 100%; background: #fff; }
 .code-wrap { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: auto; background: var(--code-bg);
   font: 13px/1.55 "CCNB Mono", Menlo, Consolas, monospace; position: relative; }
 .code-wrap pre { margin: 0; padding: 10px 14px; font: inherit; }
@@ -619,6 +630,12 @@ body.iv-open { overflow: hidden; }
 #conn-pop li a { flex: none; }
 #conn-pop ul { max-height: 45vh; overflow-y: auto; }
 #conn-pop .go { width: 100%; }
+#conn-mobile { display: none; }
+@media (max-width: 900px) {
+  #conn-mobile { display: block; flex: none; margin: 8px 12px; padding: 10px; }
+  #conn-pop { left: 12px; width: min(340px, calc(100vw - 24px)); max-height: calc(100dvh - 84px); overflow: auto; overflow-wrap: anywhere; }
+  #conn-pop .go { padding: 10px; }
+}
 
 /* ---------- 输入框(在本页打字,整条发给 cc)---------- */
 #composer { position: sticky; bottom: 0; z-index: 3; padding: 10px 28px 10px calc(28px + 132px + 28px);

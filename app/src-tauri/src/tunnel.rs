@@ -5,6 +5,7 @@ use russh::client::{self, Handle};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+#[cfg(desktop)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,7 +18,11 @@ use tokio::sync::Mutex;
 pub enum Auth {
     Password { password: String },
     /// path 为空:依次试 ~/.ssh/id_ed25519、id_ecdsa、id_rsa(和 ssh 命令的默认行为一样)
+    #[cfg(desktop)]
     Key { path: String, passphrase: Option<String> },
+    /// Android 文件选择器提供内容,不需要广泛的存储访问权限。
+    #[cfg(target_os = "android")]
+    KeyText { text: String, passphrase: Option<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -82,10 +87,12 @@ impl client::Handler for Client {
     }
 }
 
+#[cfg(desktop)]
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
+#[cfg(desktop)]
 pub fn expand_home(p: &str) -> String {
     match p.strip_prefix('~') {
         Some(rest) => home().map(|h| format!("{}{rest}", h.display())).unwrap_or_else(|| p.to_string()),
@@ -94,6 +101,7 @@ pub fn expand_home(p: &str) -> String {
 }
 
 /// 私钥文件:填了就用它;没填就找 ssh 默认的那几个
+#[cfg(desktop)]
 fn key_candidates(path: &str) -> Vec<String> {
     if !path.trim().is_empty() {
         return vec![expand_home(path.trim())];
@@ -138,6 +146,17 @@ async fn open(t: &Target) -> Result<Handle<Client>, TunnelError> {
             }
             Err(TunnelError::Auth { message: "用户名或密码不对".into() })
         }
+        #[cfg(target_os = "android")]
+        Auth::KeyText { text, passphrase } => {
+            let key = keys::decode_secret_key(text, passphrase.as_deref().filter(|s| !s.is_empty()))
+                .map_err(|_| TunnelError::Auth { message: "无法读取私钥,请检查文件格式和口令".into() })?;
+            let hash = h.best_supported_rsa_hash().await.map_err(auth_err)?.flatten();
+            if h.authenticate_publickey(&t.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(auth_err)?.success() {
+                return Ok(h);
+            }
+            Err(TunnelError::Auth { message: "服务器不接受该私钥".into() })
+        }
+        #[cfg(desktop)]
         Auth::Key { path, passphrase } => {
             let cands = key_candidates(path);
             if cands.is_empty() {
