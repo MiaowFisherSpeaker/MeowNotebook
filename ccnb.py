@@ -2216,9 +2216,9 @@ def session_keys(sid, body):
     if not name:
         raise ValueError("cc 没在运行")
     if "choose" in body:
-        term.choose(name, int(body["choose"]))
+        term.choose(name, int(body["choose"]), body.get("revision"))
     elif "tab" in body:
-        term.goto_tab(name, int(body["tab"]))
+        term.goto_tab(name, int(body["tab"]), body.get("revision"))
     else:
         term.send_keys(name, [str(k) for k in body.get("keys") or []])
     return {"ok": True}

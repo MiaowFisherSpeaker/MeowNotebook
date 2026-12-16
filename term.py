@@ -226,7 +226,10 @@ def _prompt_line(lines, prompt):
     return None
 
 
-def parse_screen(lines, cli="claude", raw=None):
+_MENU_HINT = re.compile(r"^\s*(?:enter to (?:select|confirm|submit)|esc to cancel)\b", re.I)
+
+
+def parse_screen(lines, cli="claude", raw=None, *, visible_from=0):
     """从 cc 的屏幕内容看出它在干什么:
     ready  底部有输入框(边框之间以 ❯ 开头的一行),可以输入新消息;
     busy   正在回答(状态栏有 "esc to interrupt");
@@ -238,81 +241,107 @@ def parse_screen(lines, cli="claude", raw=None):
     c = CLIS.get(cli) or CLIS[DEFAULT_CLI]
     marker = c["marker"]
     st = {"ready": False, "busy": False, "menu": None, "title": None}
-    box = None
-    if cli == "claude":
-        for i in range(len(lines) - 1, 0, -1):
-            if lines[i].startswith("❯") and _BORDER.match(lines[i - 1]):
-                box = i
-                m = _BORDER_TITLE.match(lines[i - 1].strip())
-                st["title"] = m.group(1).strip() if m else None
-                break
-    while lines and not lines[-1].strip():  # 屏幕没写满时末尾是空行
-        lines = lines[:-1]
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    lines = lines[:end]
     tail = "\n".join(lines[-8:]).lower()
-    st["busy"] = any(b in tail for b in c["busy"])  # 回答中状态栏上的提示(菜单底下的 "Esc to cancel" 不算)
+    st["busy"] = any(b in tail for b in c["busy"])
+    # 先遇到输入框就停止，防止把上一个问题里的编号列表当成当前菜单。
     numbered = cli != "claude"
-    if cli != "claude":
-        sel = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 40), -1)
-                    if _option_col(lines[i], marker, True) is not None), None)
-        if sel is None:
-            box = _prompt_line(lines, c["prompt"])
-    st["ready"] = box is not None
-    if box is not None:
-        return st
-    # 没有输入框:找最下面一个被选中的菜单项,以它的文字列为准收集同一列开头的选项
-    sel = next((i for i in range(len(lines) - 1, -1, -1) if _option_col(lines[i], marker, numbered) is not None), None)
+    box = _prompt_line(lines, c["prompt"]) if numbered else None
+    sel = None
+    actions = ("next", "submit", "chat about this")
+    for i in range(len(lines) - 1, -1, -1):
+        if i == box:
+            break
+        if not numbered and i and lines[i].startswith(marker) and _BORDER.match(lines[i - 1]) \
+                and _option_col(lines[i], marker, True) is None and lines[i][1:].strip().lower() not in actions:
+            box = i
+            m = _BORDER_TITLE.match(lines[i - 1].strip())
+            st["title"] = m.group(1).strip() if m else None
+            break
+        if _option_col(lines[i], marker, numbered) is not None:
+            sel = i
+            break
     if sel is None:
+        st["ready"] = box is not None
         return st
+
     col = _option_col(lines[sel], marker, numbered)
+    selected = lines[sel][col:].strip()
+    numbered_menu = _option_col(lines[sel], marker, True) is not None
+    if selected.lower() in actions:
+        # 光标移到 Next 时，它的缩进可能不同。仍按上面编号项的位置识别整组。
+        for line in reversed(lines[:sel]):
+            m = re.match(r"^(\s+)\d+\.\s+", line)
+            if m:
+                col, numbered_menu = len(m[1]), True
+                break
+            if line.strip() and not _BORDER.match(line) and not line.startswith(" " * (col + 1)):
+                break
 
-    def is_opt(line):
-        if len(line) <= col or line[col] == " ":
-            return False
-        pre = line[:col]
-        return pre.strip() in ("", marker)
+    # 编号可能在两位数处右对齐。缩进换行是说明，不是另一项；多选题另有独立的 Next。
+    def option(i):
+        line = lines[i]
+        if i == sel:
+            return selected
+        if _BORDER.match(line) or _MENU_HINT.match(line) or line.lstrip().startswith(marker):
+            return None
+        indent = len(line) - len(line.lstrip())
+        text = line.strip()
+        if not text:
+            return None
+        if numbered_menu:
+            if abs(indent - col) <= 1 and re.match(r"\d+\.\s+", text):
+                return text
+            if indent >= col and text.lower() in actions:
+                return text
+        elif indent == col:
+            return text
+        return None
 
-    def deeper(line):  # 选项下面的说明行(缩进更深)
-        return len(line) > col and not line[:col + 1].strip()
+    def description(line):
+        return (bool(line.strip()) and not line[:col + 1].strip() and not _BORDER.match(line)
+                and not line.lstrip().startswith(marker) and not _MENU_HINT.match(line))
 
-    def part(i):  # 选项、说明行,或夹在选项之间的分隔线(提问菜单里最后的 "Chat about this" 在分隔线下面)
-        if i < 0 or i >= len(lines):
-            return False
-        if is_opt(lines[i]) or deeper(lines[i]):
-            return True
-        return bool(_BORDER.match(lines[i])) and i + 1 < len(lines) and is_opt(lines[i + 1]) and i - 1 >= 0 \
-            and (is_opt(lines[i - 1]) or deeper(lines[i - 1]))
-
-    lo = sel
-    while part(lo - 1):
-        lo -= 1
-    hi = sel
-    while part(hi + 1):
-        hi += 1
-    opts, dcol = [], None
+    # 只跨越两项之间的空行/分隔线，不把底部提示或上方的聊天记录收进选项。
+    lo = hi = sel
+    for direction in (-1, 1):
+        i = sel + direction
+        while 0 <= i < end:
+            x = lines[i]
+            if option(i) is not None:
+                lo, hi = min(lo, i), max(hi, i)
+            elif description(x):
+                if direction > 0:
+                    hi = i
+            elif not x.strip() or _BORDER.match(x):
+                j = i + direction
+                if not 0 <= j < end or not (option(j) or (direction < 0 and description(lines[j]))):
+                    break
+            else:
+                break
+            i += direction
+    # 回看历史时，菜单必须延伸到当前画面，不能只命中已经滚走的旧菜单。
+    if hi < visible_from:
+        return st
+    opts = []
     for i in range(lo, hi + 1):
-        x = lines[i]
-        indent = len(x) - len(x.lstrip())
-        # 说明行和选项文字对齐("1. [ ] " 之后);缩进比它浅的是单独的一项(多选题下面的 "Next")
-        extra = opts and deeper(x) and x.strip() and dcol is not None and indent < dcol
-        if is_opt(x) or extra:
-            text = x[col:].strip() if is_opt(x) else x.strip()
-            m = re.match(r"\d+\.\s+(\[.\]\s+)?", text)
-            dcol = col + m.end() if m else None
-            # "1. Red ✔":提问菜单里回到前面的题时,之前选的答案后面有 ✔
+        text = option(i)
+        if text is not None:
             chosen = bool(re.search(r"\s✔$", text))
             text = re.sub(r"\s+✔$", "", text)
             opts.append({"text": re.sub(r"\s{2,}", "  ", text), "sel": i == sel, "desc": "", "chosen": chosen})
-        elif opts and deeper(x) and x.strip():
-            opts[-1]["desc"] = (opts[-1]["desc"] + " " + x.strip()).strip()
-    while opts and not opts[0]["text"]:
-        opts.pop(0)
-    if not 1 <= len(opts) <= 20:
+        elif opts and description(lines[i]):
+            opts[-1]["desc"] = (opts[-1]["desc"] + " " + lines[i].strip()).strip()
+    if not opts or not any(o["sel"] for o in opts):
         return st
     # 说明文字:选项上方连续的几行非空内容(问题、"Select model"…)
     head, i = [], lo - 1
-    while i >= 0 and len(head) < 12:  # 提问的检查页:每题一行问题、一行答案
+    while i >= 0 and len(head) < 64:  # 提问的检查页:每题一行问题、一行答案
         x = lines[i].strip()
-        if x and (_BORDER.match(lines[i]) or set(x) <= set("▔▁─━")):
+        if x and (_BORDER.match(lines[i]) or x.startswith(marker + " ") or set(x) <= set("▔▁─━")):
             break
         if x:  # 空行跳过:说明和选项之间、标签行和问题之间常隔空行
             head.insert(0, x)
@@ -322,7 +351,7 @@ def parse_screen(lines, cli="claude", raw=None):
     foot = next((x.strip() for x in lines[hi + 1:] if x.strip() and not _BORDER.match(x)), "")
     # 一次问几个问题时,问题上面有一行标签:"←  ☒ Color  ☐ Pets  ✔ Submit  →"(☒ 答过,☐ 没答,✔ Submit 是最后检查答案那页)
     tabs = None
-    for k in range(lo - 1, max(-1, lo - 30), -1):
+    for k in range(lo - 1, max(-1, lo - 64), -1):
         m = _TABS.match(lines[k])
         if m:
             tabs = [{"label": lab.strip(), "done": mark == "☒", "submit": mark == "✔"} for mark, lab in _TAB_ITEM.findall(m.group(1))]
@@ -332,8 +361,11 @@ def parse_screen(lines, cli="claude", raw=None):
             head = [h for h in head if not _TABS.match(h)]
             break
         if _BORDER.match(lines[k]):
-            continue
-    st["menu"] = {"options": opts, "head": "\n".join(head), "foot": foot[:200], "tabs": tabs or None}
+            break
+    # 点击时重新确认问题与选项没变，允许终端里单纯移动光标。
+    identity = [head, tabs, [(o["text"], o["desc"], o["chosen"]) for o in opts]]
+    revision = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:20]
+    st["menu"] = {"options": opts, "head": "\n".join(head), "foot": foot, "tabs": tabs or None, "revision": revision}
     return st
 
 
@@ -349,8 +381,47 @@ def _current_tab(raw):
 
 
 def screen_state(name, cli=None):
-    raw = tmux("capture-pane", "-p", "-e", "-t", f"={name}:").stdout.splitlines()
-    return parse_screen([_ANSI.sub("", x) for x in raw], cli or session_cli(name), raw)
+    cli = cli or session_cli(name)
+
+    # -J 只合并 tmux 标记为软换行的内容，保留真正的换行、缩进和标签颜色。
+    def capture(*extra):
+        raw = tmux("capture-pane", "-p", "-e", "-J", *extra, "-t", f"={name}:").stdout.splitlines()
+        return raw, [_ANSI.sub("", x).rstrip() for x in raw]
+
+    raw, lines = capture()
+    current = parse_screen(lines, cli, raw)
+    # 旧客户端/本地终端可能只有几行。只有当前屏从第 2 项以后开始时才回看历史。
+    # 禁止用历史里的旧菜单覆盖正常提示符，或把两次重画的选项拼在一起。
+    if not lines or current["ready"] or current["busy"]:
+        return current
+    marker = (CLIS.get(cli) or CLIS[DEFAULT_CLI])["marker"]
+    item = re.compile(rf"^\s*(?:{re.escape(marker)}\s+)?(\d{{1,4}})\.\s+")
+    first = item.match(lines[0])
+    if not first or int(first[1]) <= 1:
+        return current
+    if not current["menu"] and not any(_MENU_HINT.match(x) for x in lines[-4:]):
+        return current
+    more, full = capture("-S", "-96")
+    if len(full) <= len(lines) or full[-len(lines):] != lines:
+        return current
+    # 从第 1 项之前的标题开始解析，不采纳更早的对话、旧光标或输入框。
+    split = len(full) - len(lines)
+    start = next((i for i in range(split - 1, -1, -1)
+                  if (m := item.match(full[i])) and m[1] == "1"), None)
+    if start is None or sum(_option_col(x, marker) is not None for x in full[start:]) != 1:
+        return current
+    top = start
+    while top and start - top < 64 and full[top - 1].strip() and not _BORDER.match(full[top - 1]):
+        top -= 1
+    extended = parse_screen(full[top:], cli, more[top:], visible_from=split - top)
+    opts = (extended["menu"] or {}).get("options", [])
+    nums = [int(m[1]) for o in opts if (m := item.match(o["text"]))]
+    if len(nums) < int(first[1]) or nums != list(range(1, len(nums) + 1)):
+        return current
+    visible = (current["menu"] or {}).get("options", [])
+    if visible and opts[-len(visible):] != visible:
+        return current
+    return extended
 
 
 def screen_title(name):
@@ -433,9 +504,11 @@ def send_keys(name, keys):
         tmux("send-keys", "-t", f"={name}:", *keys)
 
 
-def choose(name, index):
+def choose(name, index, revision=None):
     """在 cc 当前弹出的菜单里选第 index 项:按 ↑/↓ 移过去再回车(按当时的屏幕现算,不靠网页上可能过时的画面)。"""
     menu = screen_state(name)["menu"]
+    if revision is not None and (not menu or revision != menu["revision"]):
+        raise ValueError("问题或选项已变化，请重新确认后再选")
     if not menu or not 0 <= index < len(menu["options"]):
         raise ValueError("cc 现在没有弹出这个菜单,刷新一下再选")
     cur = next(i for i, o in enumerate(menu["options"]) if o["sel"])
@@ -443,9 +516,11 @@ def choose(name, index):
     send_keys(name, ["Down" if d > 0 else "Up"] * abs(d) + ["Enter"])
 
 
-def goto_tab(name, index):
+def goto_tab(name, index, revision=None):
     """提问菜单:跳到第 index 个标签(某一题,或最后的 Submit 检查页),按 ←/→ 过去。可以回到答过的题改答案。"""
     menu = screen_state(name)["menu"]
+    if revision is not None and (not menu or revision != menu["revision"]):
+        raise ValueError("问题或选项已变化，请重新确认后再选")
     tabs = (menu or {}).get("tabs")
     if not tabs or not 0 <= index < len(tabs):
         raise ValueError("cc 现在没有在提问,刷新一下再试")
@@ -660,7 +735,7 @@ def plan_session_id(args, latest_sid=None):
     return ["--session-id", sid, *args], sid
 
 
-def new_session(cwd, cc_args=(), cols=200, rows=50, latest_sid=None, attach=None, sid=None, cli=DEFAULT_CLI, effort=None,
+def new_session(cwd, cc_args=(), cols=200, rows=64, latest_sid=None, attach=None, sid=None, cli=DEFAULT_CLI, effort=None,
                 model=None):
     """新开一个 tmux 终端运行 cc。attach=<后台会话 id>:改为运行 `claude attach <id>` 接入 cc 后台会话
     (agent 视图里 fork 出的会话都在 cc 的后台进程里跑,不能再 --resume),sid 是它的会话 ID。

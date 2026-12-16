@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>MeowNotebook</title>
 <link rel="stylesheet" href="vendor/katex/katex.min.css">
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
@@ -224,8 +224,13 @@
 <div id="drop" hidden><div id="drop-hint"></div><div id="drop-ghost"></div></div>
 <div id="zmenu" hidden></div>
 <div id="conn-pop" hidden></div>
-<button id="ball" hidden aria-label="延迟和额度"><span class="bars"></span><span class="ms">–</span></button>
-<div id="ball-pop" hidden></div>
+<button id="ball" hidden aria-label="延迟和额度" aria-controls="ball-pop" aria-expanded="false"><span class="bars"></span><span class="ms">–</span></button>
+<div id="ball-pop" hidden>
+  <div class="bp-head"><b>到服务器的延迟</b><span class="sp"></span><b id="ball-latency"></b>
+    <button type="button" id="ball-close" aria-label="关闭悬浮球详情" title="关闭">×</button>
+  </div>
+  <div id="ball-body"></div>
+</div>
 <div id="settings" hidden>
   <div class="dlg" role="dialog" aria-labelledby="set-title">
     <header><h2 id="set-title">设置</h2><button id="set-close" class="x" title="关闭">✕</button></header>

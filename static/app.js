@@ -579,7 +579,7 @@ $('#sessions').addEventListener('click', async e => {
     else if (r.worktree) toast(`已新建工作树 ${r.worktree.branch}`, 3000);
     await loadTerms();
     if (r.sid) { location.hash = '#/s/' + r.sid; if (narrow.matches) showSide(false); }
-    if (r.cli === 'codex' && !panelShown('terminal')) showPanel('terminal');
+    if (r.cli === 'codex' && !narrow.matches && !panelShown('terminal')) showPanel('terminal');
     loadSessions();
     return;
   }
@@ -1288,6 +1288,7 @@ function layoutMap() {
   const toc = $('#toc');
   const top = ($('#top')?.offsetHeight || 80) + 8;
   setVar($('#main'), '--top-h', (top - 8) + 'px');
+  setVar($('#composer'), '--main-height', $('#main').clientHeight + 'px');
   setVar(toc, '--toc-top', top + 'px');
   setVar(toc, '--toc-h', Math.max(160, $('#main').clientHeight - top - 8) + 'px');
 }
@@ -1443,7 +1444,7 @@ async function loadTerms() {
 const resumeCmd = (cli = state.data?.meta.cli) => ({ codex: 'codex resume', agy: 'agy --resume' })[cli] || 'cc --resume';
 function syncDock() {
   requestAnimationFrame(layoutMap);
-  const idle = !state.data || !!state.data.meta?.fork || state.data.meta?.cli === 'dsh' || $('#view').classList.contains('stars') || $('#view').classList.contains('file');
+  const idle = !state.data || !!state.data.meta?.fork || state.data.meta?.cli === 'dsh' || $('#view').matches('.stars, .file, .summary');
   if (dock.classList.contains('idle') !== idle) { dock.classList.toggle('idle', idle); renderZones(); }
   if (idle) { dock.classList.remove('on'); setZoneInfo(); renderComposer(); return detachTerm(); }
   const t = tv.bySid.get(state.data.meta.id);
@@ -1591,9 +1592,10 @@ function renderComposer() {
   const box = $('#composer');
   const show = !!state.data && !state.data.meta?.fork && !$('#view').hidden && !$('#view').matches('.file, .stars, .summary');
   box.hidden = !show;
-  if (!show) return;
+  if (!show) { closeMenuReader(); return; }
   const sid = state.data.meta.id;
   if (cm.sid !== sid) {  // 换了会话:先把上一个会话没存完的草稿存掉,再放回这个会话的草稿
+    closeMenuReader();
     if (cmSaveT) cmSaveDraft(true);
     sg.info = null; sg.sid = null; sgClose(); loadSessionCli(sid); $('#cm-info').hidden = true;
     cm.sid = sid; cm.err = ''; cm.sentAt = 0; cm.note = ''; cm.queue = [];
@@ -1635,6 +1637,13 @@ function renderComposer() {
   else msg = `<span class="dot live"></span>运行中 · ${esc(t.name)}`;
   st.innerHTML = msg; st.classList.toggle('warn', warn); st.title = st.textContent;
   $('#cm-term').textContent = ds ? '在 DSH Web 打开此会话' : panelShown('terminal') ? '收起终端' : '打开终端';
+  if (ds) {
+    $('#cm-term').removeAttribute('aria-expanded');
+    $('#cm-term').removeAttribute('aria-controls');
+  } else {
+    $('#cm-term').setAttribute('aria-expanded', String(panelShown('terminal')));
+    $('#cm-term').setAttribute('aria-controls', 'dock');
+  }
   $('#cm-term').title = ds ? '在 DSH Web 中使用模型设置、权限确认和插件' : '打开 / 收起终端(Ctrl/⌘+J)';
   const menu = scr?.menu, mel = $('#cm-menu');
   const free = menu ? menu.options.findIndex(o => FREE_RE.test(o.text)) : -1;
@@ -1643,8 +1652,14 @@ function renderComposer() {
     : `给 ${who} 发消息…（${shortcut} 发送，${shortcut === 'Enter' ? 'Shift+Enter' : 'Enter'} 换行）`;
   cmText.enterKeyHint = shortcut === 'Enter' ? 'send' : 'enter';
   if (menu && free >= 0 && !blocked && !cm.sending && !cm.err) st.textContent = 'cc 在问你 ↑ 点一个选项,或在下面输入自己的答案';
+  if (!menu) closeMenuReader();
+  if (menu && (mel.hidden || mel.dataset.head !== menu.head)) mel.scrollTop = 0;
   mel.hidden = !menu;
-  if (menu) setHTML(mel, menuHTML(menu, { free, multi, who }));
+  if (menu) {
+    mel.dataset.head = menu.head;
+    mel.dataset.revision = menu.revision || '';
+    setHTML(mel, menuHTML(menu, { free, multi, who }));
+  }
 }
 // ---------- 模型 / 思考强度 / 斜杠命令候选 ----------
 // 输入框底栏的按钮显示这个会话现在的模型和强度,点开选;也可以输入 /model、/effort。
@@ -1839,11 +1854,23 @@ document.addEventListener('mousedown', e => { if (sg.open && !e.target.closest('
 // cc 一次问几个问题时(AskUserQuestion):上面是题目标签,点标签切到那一题(终端里的 ←/→),
 // 答过的题可以回去改,之前选的答案带 ✓;最后一页"检查答案"列出每题的答案,点某一题回去改。
 const OPT_RE = /^(\d+)\.\s+(?:\[(.)\]\s+)?(.*)$/;
+// 直接移动同一份菜单。切题、勾选和服务器刷新在展开前后保持一致。
+const menuReader = document.createElement('dialog');
+menuReader.id = 'menu-reader';
+menuReader.setAttribute('aria-label', '完整选项');
+document.body.append(menuReader);
+function closeMenuReader() {
+  if (menuReader.open) menuReader.close();
+  if (menuReader.firstChild) $('#dsh-inputs').after(menuReader.firstChild);
+}
+menuReader.addEventListener('close', () => { if (!menuReader.open) closeMenuReader(); });
+menuReader.addEventListener('click', e => { if (e.target === menuReader) closeMenuReader(); });
 function menuHTML(menu, { free, multi, who }) {
   const tabs = menu.tabs || [], cur = tabs.findIndex(t => t.cur);
   const review = tabs[cur]?.submit || /^Review your answers/m.test(menu.head);
   const lines = (menu.head || '').split('\n').filter(Boolean);
-  let h = '';
+  let h = `<div class="mq-bar"><b>${esc(who)} · ${review ? '检查答案' : '等待选择'}</b>
+    <button type="button" data-expand><span>展开查看</span><span>收起</span></button></div>`;
   if (tabs.length) {
     const done = tabs.filter(t => t.done).length, total = tabs.filter(t => !t.submit).length;
     h += `<div class="mq-tabs"><span class="mq-prog">${done}/${total}</span>` + tabs.map((t, i) =>
@@ -1858,6 +1885,11 @@ function menuHTML(menu, { free, multi, who }) {
       if (/^●/.test(x)) qa.push({ q: x.replace(/^●\s*/, ''), a: [] });
       else if (/^→/.test(x) && qa.length) qa.at(-1).a.push(x.replace(/^→\s*/, ''));
       else if (/^⚠/.test(x)) warn = x.replace(/^⚠\s*/, '');
+      else if (qa.length) {
+        const item = qa.at(-1);
+        if (item.a.length) item.a[item.a.length - 1] += ' ' + x;
+        else item.q += ' ' + x;
+      }
     }
     h += `<div class="mq-q">检查答案</div>` + (warn ? `<div class="mq-warn">⚠ 还有问题没回答</div>` : '');
     // 检查页只列答过的题,顺序和标签一致:第 k 条对应第 k 个答过的标签
@@ -1869,17 +1901,14 @@ function menuHTML(menu, { free, multi, who }) {
     }).join('') + '</div>';
     const un = tabs.filter(t => !t.done && !t.submit);
     if (un.length) h += `<div class="mq-un">未回答:${un.map(t => `<button class="link" data-tab="${tabs.indexOf(t)}">${esc(t.label)}</button>`).join('、')}</div>`;
-  } else if (lines.length) {
-    const q = lines.at(-1), rest = lines.slice(0, -1);
-    h += (rest.length ? `<div class="mq-pre">${esc(rest.join('\n'))}</div>` : '') + `<div class="mq-q">${esc(q)}</div>`;
-  }
+  } else if (lines.length) h += `<div class="mq-q">${esc(lines.join('\n'))}</div>`;
   if (tabs.length && !review) h += `<div class="mq-kind">${multi ? '多选 · 可以选几项,选好后点"下一步"' : '单选 · 点一项就选定'}</div>`;
   h += '<div class="mq-opts">' + menu.options.map((o, i) => {
     if (i === free) return '';  // 自己填答案:用下面的输入框
     const m = OPT_RE.exec(o.text);
     if (!m) {  // 不带序号的一项:多选题下面的 Next
       const next = /^next$/i.test(o.text.trim());
-      return `<button class="mq-act${o.sel ? ' sel' : ''}" data-i="${i}">${esc(next ? '下一步 →' : o.text)}</button>`;
+      return `<button class="mq-act${o.sel ? ' sel' : ''}" data-i="${i}">${esc(next ? '下一步 →' : o.text)}${o.desc ? `<small>${esc(o.desc)}</small>` : ''}</button>`;
     }
     const [, n, box, label] = m, checked = box && box !== ' ';
     const chat = /^chat about this$/i.test(label.trim());
@@ -1888,7 +1917,7 @@ function menuHTML(menu, { free, multi, who }) {
       `${mark}<span class="mq-t"><span class="mq-l">${esc(chat ? '换个方式:直接跟 ' + who + ' 聊' : label)}</span>` +
       `${o.desc ? `<small>${esc(o.desc)}</small>` : ''}</span>${o.chosen ? '<span class="mq-ck" title="之前选的答案">✓ 已选</span>' : ''}</button>`;
   }).join('') + '</div>';
-  const tip = free >= 0 ? '✎ 也可以在下面的输入框里写自己的答案' : menu.foot && !/^Enter to/i.test(menu.foot) ? menu.foot : '';
+  const tip = free >= 0 ? '✎ 可在会话输入框里写自己的答案' : menu.foot || '';
   const prev = cur > 0 ? `<button data-tab="${cur - 1}" title="上一题(终端里的 ←)">‹ 上一题</button>` : '';
   const next = cur >= 0 && cur < tabs.length - 1 ? `<button data-tab="${cur + 1}" title="下一题(终端里的 →)">${tabs[cur + 1].submit ? '去提交' : '下一题'} ›</button>` : '';
   h += `<div class="mq-foot"><span class="mq-tip">${esc(tip)}</span><span class="sp"></span>${prev}${next}` +
@@ -1898,7 +1927,7 @@ function menuHTML(menu, { free, multi, who }) {
 async function cmKeys(body) {
   const sid = state.data?.meta.id; if (!sid) return;
   const r = await post(`/api/sessions/${sid}/keys`, body).catch(() => ({ error: '网络错误' }));
-  if (r.error) toast(r.error, 2500);
+  if (r.error && sid === cm.sid) { closeMenuReader(); toast(r.error, 2500); }
   setTimeout(loadTerms, 250); setTimeout(loadTerms, 1200);  // 菜单 / 回答状态尽快刷新
 }
 function renderQueue() {
@@ -2153,8 +2182,16 @@ async function openDshWeb(sid) {
 $('#cm-term').addEventListener('click', () => state.data?.meta.cli === 'dsh' ? openDshWeb(state.data.meta.id) : showPanel('terminal', true));
 $('#cm-menu').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.i != null) cmKeys({ choose: +b.dataset.i });
-  else if (b.dataset.tab != null) cmKeys({ tab: +b.dataset.tab });
+  if (b.hasAttribute('data-expand')) {
+    if (menuReader.open) return closeMenuReader();
+    menuReader.append($('#cm-menu'));
+    menuReader.showModal();
+    $('#cm-menu').scrollTop = 0;
+    return;
+  }
+  const revision = e.currentTarget.dataset.revision || undefined;
+  if (b.dataset.i != null) cmKeys({ choose: +b.dataset.i, revision });
+  else if (b.dataset.tab != null) cmKeys({ tab: +b.dataset.tab, revision });
   else if (b.dataset.key) cmKeys({ keys: [b.dataset.key] });
 });
 
@@ -2162,10 +2199,46 @@ function fittedTermSize() {
   const terminal = tv.term;
   if (!terminal) return null;
   const fit = $('#termbox').offsetWidth && tv.fit.proposeDimensions();
-  const cols = Math.max(20, fit?.cols || terminal.cols), rows = Math.max(5, fit?.rows || terminal.rows);
+  // tmux 的行数决定了 CLI 能画出多少选项。保留完整画布，让面板只决定可见范围。
+  const cols = Math.max(40, fit?.cols || terminal.cols), rows = Math.max(64, fit?.rows || terminal.rows);
   if (terminal.cols !== cols || terminal.rows !== rows) terminal.resize(cols, rows);
+  followTerm();
   return { cols, rows };
 }
+
+// 新输出跟随光标。用户正在往上翻时不抢走位置，输入后再跟随。
+function followTerm(input = false) {
+  if (input) tv.followTop = null;
+  if (tv.followFrame) return;
+  tv.followFrame = requestAnimationFrame(() => {
+    tv.followFrame = 0;
+    const box = $('#termbox'), term = tv.term;
+    if (!term || !box.clientHeight) return;
+    const max = box.scrollHeight - box.clientHeight;
+    if (tv.followTop != null && Math.abs(box.scrollTop - tv.followTop) > 3 && box.scrollTop < max - 3) return;
+    const buf = term.buffer.active;
+    let row = buf.cursorY;
+    // 隐藏光标的全屏程序常把光标移回左上角。
+    if (!row) {
+      for (let y = term.rows - 1; y > 0; y--) {
+        if (buf.getLine(buf.baseY + y)?.translateToString(true).trim()) { row = y; break; }
+      }
+    }
+    const cell = term.element.querySelector('.xterm-screen').offsetHeight / term.rows;
+    box.scrollTop = (row + 3) * cell - box.clientHeight;
+    tv.followTop = box.scrollTop;
+  });
+}
+
+// 虚拟屏幕高于面板时先滚动面板。到达边界后继续交给 tmux 处理历史回滚。
+$('#termbox').addEventListener('wheel', e => {
+  const box = e.currentTarget;
+  if (e.deltaY < 0 ? box.scrollTop > 0 : box.scrollTop + box.clientHeight < box.scrollHeight - 1) e.stopPropagation();
+}, { capture: true, passive: true });
+$('#termbox').addEventListener('touchmove', e => {
+  const box = e.currentTarget;
+  if (box.scrollHeight > box.clientHeight) e.stopPropagation();
+}, { capture: true, passive: true });
 
 function sendTermSize(ws, size) {
   if (!size || ws?.readyState !== 1) return;
@@ -2185,6 +2258,9 @@ function fitTerm() {
 function detachTerm() {
   clearTimeout(tv.retry);
   clearTimeout(tv.resizeTimer);
+  cancelAnimationFrame(tv.followFrame);
+  tv.followFrame = 0;
+  tv.followTop = null;
   if (tv.ws) retireWS(tv.ws);
   tv.ro?.disconnect();
   tv.term?.dispose();
@@ -2276,10 +2352,11 @@ async function attachTerm({ name, cli, cwd }) {
   try { await loadXterm(); } catch { if (tv.name === name) tv.name = null; toast('终端加载失败,网络不好?稍后会自动重试', 3000); return; }
   await monoReady;
   if (tv.name !== name || tv.term) return;
+  if (!panelShown('terminal')) return detachTerm();
   tv.term = new Terminal({
     fontFamily: '"CCNB Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Sarasa Mono SC", monospace',
     // 光标闪烁是无限循环的 CSS 动画,终端有焦点时浏览器每帧都要处理,节能模式下关掉
-    fontSize: 14, cursorBlink: !eco(), allowProposedApi: true, scrollback: 1000, theme: { background: '#1e1e1e' },
+    fontSize: narrow.matches ? 12 : 14, cursorBlink: !eco(), allowProposedApi: true, scrollback: 1000, theme: { background: '#1e1e1e' },
     ...(cli === 'agy' ? {
       minimumContrastRatio: 4.5,
       linkHandler: { allowNonHttpProtocols: true, activate: (_, uri) => openTermLink(uri, cwd) },
@@ -2298,7 +2375,8 @@ async function attachTerm({ name, cli, cwd }) {
   tv.dataN = tv.mark = 0;
   // 不回答"你是什么终端"的查询(tmux 连上时会问):网络慢时这个回答会被拆开、迟到,tmux 就当成打字,输入框里冒出 ?1;2c
   for (const id of [{ final: 'c' }, { prefix: '>', final: 'c' }]) tv.term.parser.registerCsiHandler(id, () => true);
-  tv.term.onData(d => { tv.dataN++; sendInput(d); });
+  tv.term.onWriteParsed(() => followTerm());
+  tv.term.onData(d => { followTerm(true); tv.dataN++; sendInput(d); });
   const keylog = localGet('keylog', '') === '1';  // 排查用:localStorage 里设 ccnb.keylog = 1,控制台打印按键和输入事件
   tv.term.attachCustomKeyEventHandler(e => {
     if (keylog) console.log(e.type, e.key, e.keyCode, e.isComposing);
@@ -2436,7 +2514,7 @@ $('#dock-go').addEventListener('click', async () => {
   b.disabled = false; syncDock();
   if (r.error) return alert(r.error);
   await loadTerms();
-  setTimeout(() => tv.term?.focus(), 300);
+  if (!narrow.matches) setTimeout(() => tv.term?.focus(), 300);
 });
 $('#dock-kill').addEventListener('click', async () => {
   const t = tv.terms?.find(x => x.name === tv.name);
@@ -2631,7 +2709,7 @@ function svgSplit(art, code, text) {
 let pdfPreview = null;
 async function openFile(path, line) {
   state.sid = null; state.data = null; state.version = null;
-  detachTerm();
+  syncDock();
   const here = pageHash();
   const r = await fetch(`/api/fs/read?path=${encodeURIComponent(path)}`).then(r => r.json()).catch(() => ({ error: '网络错误' }));
   if (pageHash() !== here) return;
@@ -2743,7 +2821,7 @@ async function openStars() {
 }
 function renderStars() {
   $('#empty').hidden = true; $('#view').hidden = false;
-  $('#view').classList.remove('file', 'summary'); $('#view').classList.add('stars'); detachTerm(); $('#star-link').classList.add('on');
+  $('#view').classList.remove('file', 'summary'); $('#view').classList.add('stars'); syncDock(); $('#star-link').classList.add('on');
   $('#sum-link').classList.remove('on');
   $('#title').textContent = '★ 收藏';
   document.title = '收藏 · MeowNotebook';
@@ -2766,7 +2844,7 @@ const pageHash = () => imgv.open ? imgv.under : location.hash;
 async function openSummary(id) {
   const here = pageHash();
   $('#empty').hidden = true; $('#view').hidden = false;
-  $('#view').classList.remove('file'); $('#view').classList.add('stars', 'summary'); detachTerm();
+  $('#view').classList.remove('file'); $('#view').classList.add('stars', 'summary'); syncDock();
   $('#star-link').classList.remove('on'); $('#sum-link').classList.add('on');
   $('#title').textContent = '✦ 总结';
   document.title = '总结 · MeowNotebook';
@@ -3005,7 +3083,7 @@ function effective() {
   return {
     left: { panels: others, active: others.includes(lay.mobile) ? lay.mobile : 'sessions', open: true, size: 300 },
     right: { panels: [], active: null, open: false, size: 0 },
-    bottom: { panels: ['terminal'], active: 'terminal', open: true, size: lay.zones[zoneOf('terminal')].size },
+    bottom: { panels: ['terminal'], active: 'terminal', open: !!lay.mobileTerminal && !dock.classList.contains('idle'), size: lay.mobileHeight || 300 },
   };
 }
 function panelShown(p) {
@@ -3024,13 +3102,13 @@ function renderZones() {
     el.hidden = !z.panels.length || !z.open;
     // 底部只放着终端、又没有打开会话时,只留一条标题栏
     el.classList.toggle('min', zn === 'bottom' && z.active === 'terminal' && dock.classList.contains('idle'));
-    if (zn !== 'bottom' || !narrow.matches) el.style.setProperty(zn === 'bottom' ? '--zh-bottom' : '--zw-' + zn, z.size + 'px');
+    el.style.setProperty(zn === 'bottom' ? '--zh-bottom' : '--zw-' + zn, z.size + 'px');
     const tabs = z.panels.map(p => `<button class="ztab${p === z.active ? ' on' : ''}" data-p="${p}" title="点击切换;拖动可移到别处">` +
       `<svg class="i"><use href="#i-${PANELS[p].icon}"/></svg>${PANELS[p].title}</button>`).join('');
     el.querySelector('.zhead').innerHTML = tabs + `<span class="zinfo"></span><span class="sp"></span>` +
       (narrow.matches && zn === 'left' ? '<button class="zbtn" type="button" data-act="settings" title="设置" aria-label="设置"><svg class="i"><use href="#i-gear"/></svg></button>' : '') +
       (narrow.matches ? '' : `<button class="zbtn" data-act="menu" title="移动面板 / 布局"><svg class="i"><use href="#i-more"/></svg></button>`) +
-      `<button class="zbtn" data-act="close" title="收起${zn === 'bottom' ? '(Ctrl/⌘+J)' : zn === 'left' ? '(Ctrl/⌘+B)' : ''}"><svg class="i"><use href="#i-min"/></svg></button>`;
+      `<button class="zbtn" data-act="close" aria-label="收起${zn === 'bottom' && z.active === 'terminal' ? '终端' : '面板'}" title="收起${zn === 'bottom' ? '(Ctrl/⌘+J)' : zn === 'left' ? '(Ctrl/⌘+B)' : ''}">${narrow.matches && zn === 'bottom' ? '收起' : '<svg class="i"><use href="#i-min"/></svg>'}</button>`;
   }
   document.querySelectorAll('#rail [data-panel]').forEach(b => b.classList.toggle('on', panelShown(b.dataset.panel)));
   if (panelShown('changes')) loadChanges();
@@ -3045,7 +3123,9 @@ function setZoneInfo() {
 }
 function showPanel(p, toggle = false) {
   if (narrow.matches) {
-    if (p !== 'terminal') {
+    if (p === 'terminal') {
+      lay.mobileTerminal = !toggle || !lay.mobileTerminal;
+    } else {
       if (toggle && panelShown(p)) { showSide(false); return; }
       lay.mobile = p; document.body.classList.remove('side-hidden');
     }
@@ -3058,7 +3138,7 @@ function showPanel(p, toggle = false) {
   if (panelShown(p)) {
     if (p === 'files') onFilesShown();
     if (p === 'side') onSideShown();
-    if (p === 'terminal') setTimeout(() => tv.term?.focus(), 50);
+    if (p === 'terminal' && !narrow.matches) setTimeout(() => tv.term?.focus(), 50);
     if (p === 'sessions' && !toggle) $('#search').focus();
   }
 }
@@ -3099,12 +3179,15 @@ document.querySelectorAll('.zone .zhead').forEach(h => {
   h.addEventListener('click', e => {
     const t = e.target.closest('.ztab'), b = e.target.closest('.zbtn');
     const zn = h.parentNode.dataset.zone;
+    if (narrow.matches && zn === 'bottom' && (t || b?.dataset.act === 'close')) {
+      return showPanel('terminal', true);
+    }
     if (t) {
       if (narrow.matches) { lay.mobile = t.dataset.p; saveLayout(); renderZones(); if (t.dataset.p === 'files') onFilesShown(); return; }
       const z = lay.zones[zn];
       if (z.active !== t.dataset.p) { z.active = t.dataset.p; saveLayout(); renderZones(); if (z.active === 'files') onFilesShown(); }
     } else if (b?.dataset.act === 'close') {
-      if (narrow.matches && zn === 'left') showSide(false); else toggleZone(narrow.matches ? zoneOf('terminal') : zn);
+      if (narrow.matches && zn === 'left') showSide(false); else toggleZone(zn);
     } else if (b?.dataset.act === 'menu') openZoneMenu(zn, b);
   });
 });
@@ -3186,22 +3269,24 @@ document.querySelectorAll('.zone .zsplit').forEach(sp => sp.addEventListener('po
     const r = el.getBoundingClientRect();
     let v = zn === 'left' ? ev.clientX - r.left : zn === 'right' ? r.right - ev.clientX : r.bottom - ev.clientY;
     const max = vert ? innerHeight - 140 : Math.min(SIZE[zn][1], innerWidth - 420);
-    z.size = Math.round(Math.max(SIZE[zn][0], Math.min(max, v)));
-    el.style.setProperty(vert ? '--zh-bottom' : '--zw-' + zn, z.size + 'px');
+    const size = Math.round(Math.max(SIZE[zn][0], Math.min(max, v)));
+    if (vert && narrow.matches) lay.mobileHeight = size;
+    else z.size = size;
+    el.style.setProperty(vert ? '--zh-bottom' : '--zw-' + zn, size + 'px');
   };
   const up = () => {
-    removeEventListener('pointermove', move); removeEventListener('pointerup', up);
+    removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
     document.body.classList.remove('resizing', 'ns', 'ew'); sp.classList.remove('on');
     saveLayout(); fitTerm(); layoutMap();
   };
-  addEventListener('pointermove', move); addEventListener('pointerup', up);
+  addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 }));
 // Ctrl/⌘+B 收起 / 展开左侧,Ctrl/⌘+J 底部。焦点在终端里时不拦截(cc 自己用 Ctrl+B)
 document.addEventListener('keydown', e => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.target.closest?.('.xterm, input, textarea:not(#cm-text)')) return;
   const k = e.key.toLowerCase();
   if (k === 'b') { e.preventDefault(); narrow.matches ? showSide(document.body.classList.contains('side-hidden')) : toggleZone('left'); }
-  else if (k === 'j') { e.preventDefault(); toggleZone(zoneOf('terminal') === 'bottom' ? 'bottom' : zoneOf('terminal')); }
+  else if (k === 'j') { e.preventDefault(); narrow.matches ? showPanel('terminal', true) : toggleZone(zoneOf('terminal')); }
 });
 window.addEventListener('resize', () => { if (!narrow.matches) requestAnimationFrame(fitTerm); });
 
@@ -3292,11 +3377,12 @@ function route() {
     if (location.hash === imgv.under) return;  // 关掉图片回到原页:不重新加载,阅读位置不变
   }
   if (curHash !== location.hash) {
+    closeMenuReader();
     pdfPreview?.abort();
     pdfPreview = null;
   }
   curHash = location.hash;
-  if (/^#\/g(\/|$)/.test(curHash)) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); detachTerm(); }
+  if (/^#\/g(\/|$)/.test(curHash)) { stash(); state.sid = null; state.data = null; renderSessions(); renderTabbar(); syncDock(); }
   if (window.groupsRoute?.(curHash)) return;  // 群聊(groups.js)
   const t = location.hash.match(/^#\/t\/([\w-]+)/);  // 旧链接:终端名 → 对应会话
   if (t) {
@@ -3324,7 +3410,7 @@ function route() {
   if (sid) state.lastSid = sid;
   stash();
   state.sid = sid; state.data = null; state.version = null;
-  if (!sid) { $('#view').hidden = true; $('#empty').hidden = false; detachTerm(); }
+  if (!sid) { $('#view').hidden = true; $('#empty').hidden = false; syncDock(); }
   const c = sid && tabset.cache.get(sid);
   if (sid) openTab(sid); else renderTabbar();
   renderSessions();
@@ -3896,8 +3982,10 @@ function drawBallPop() {
   const avg = ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null;
   const age = a => { const m = Math.round((Date.now() / 1000 - a.at) / 60); return m < 1 ? '刚刚' : m < 60 ? m + ' 分钟前' : fmtTime(a.at); };
   const busy = ball.agents?.some(a => a.busy);
-  setHTML(ball.pop, `<div class="bp-h"><b>到服务器的延迟</b><span class="sp"></span><b style="color:${rttColor(now)}">${ball.rtt.length ? now == null ? '没有响应' : now + ' ms' : '测量中'}</b></div>
-    <div class="bp-spark">${ball.rtt.map(x => `<i style="height:${x == null ? 100 : Math.max(6, x / top * 100)}%;background:${rttColor(x)}"></i>`).join('')}</div>
+  const latency = $('#ball-latency');
+  latency.style.color = rttColor(now);
+  latency.textContent = ball.rtt.length ? now == null ? '没有响应' : now + ' ms' : '测量中';
+  setHTML($('#ball-body'), `<div class="bp-spark">${ball.rtt.map(x => `<i style="height:${x == null ? 100 : Math.max(6, x / top * 100)}%;background:${rttColor(x)}"></i>`).join('')}</div>
     <div class="bp-sub">最近 ${ball.rtt.length} 次${avg != null ? ` · 平均 ${avg} · 最低 ${Math.min(...ok)} · 最高 ${Math.max(...ok)} ms` : ''}${lost ? ` · 失败 ${lost} 次` : ''}</div>
     ${loadHTML()}
     <div class="bp-h bp-sec"><b>额度</b><span class="sp"></span><button class="link" data-refresh ${busy ? 'disabled' : ''}>${busy ? '正在查…' : '刷新'}</button></div>` +
@@ -3914,6 +4002,15 @@ function drawBallPop() {
     }).join('')));
   placeBallPop();
 }
+function showBallPop(open) {
+  ball.pop.hidden = !open;
+  ball.el.setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  drawBallPop();
+  $('#ball-body').scrollTop = 0;
+  ballPing(); ballLoad(); ballQuota('open');
+  if (codexAcc.ballOpen) loadCodexAccounts();
+}
 function placeBall(x, y) {
   const w = ball.el.offsetWidth || 54, h = ball.el.offsetHeight || 54;
   ball.x = Math.max(4, Math.min(innerWidth - w - 4, x)); ball.y = Math.max(4, Math.min(innerHeight - h - 4, y));
@@ -3922,14 +4019,19 @@ function placeBall(x, y) {
 }
 function placeBallPop() {
   const b = ball.el.getBoundingClientRect(), p = ball.pop, w = p.offsetWidth, h = p.offsetHeight;
+  if (narrow.matches) {
+    p.style.left = Math.max(8, (innerWidth - w) / 2) + 'px';
+    p.style.top = Math.max(8, Math.min(innerHeight - h - 8, b.top < innerHeight / 2 ? b.bottom + 8 : b.top - h - 8)) + 'px';
+    return;
+  }
   p.style.left = Math.max(8, Math.min(innerWidth - w - 8, b.left + b.width / 2 < innerWidth / 2 ? b.right + 8 : b.left - w - 8)) + 'px';
   p.style.top = Math.max(8, Math.min(innerHeight - h - 8, b.top + b.height / 2 - h / 2)) + 'px';
 }
 // 位置存成占窗口的比例:窗口大小变了也在差不多的地方
 function ballHome() {
-  let p = [1, .62];
-  try { const s = JSON.parse(localGet('ballPos', 'null')); if (Array.isArray(s) && s.every(Number.isFinite)) p = s; } catch {}
-  placeBall(p[0] * (innerWidth - 62) + 4, p[1] * (innerHeight - 62) + 4);
+  let p = narrow.matches ? [1, 0] : [1, .62];
+  try { const s = JSON.parse(localGet(narrow.matches ? 'mobileBallPos' : 'ballPos', 'null')); if (Array.isArray(s) && s.every(Number.isFinite)) p = s; } catch {}
+  placeBall(p[0] * (innerWidth - 62) + 4, p[1] * (innerHeight - ball.el.offsetHeight - 8) + 4);
 }
 {
   let d = null, moved = false;
@@ -3945,14 +4047,14 @@ function ballHome() {
   });
   ball.el.addEventListener('lostpointercapture', () => {
     d = null; ball.el.classList.remove('drag');
-    if (moved) localSet('ballPos', JSON.stringify([(ball.x - 4) / Math.max(1, innerWidth - 62), (ball.y - 4) / Math.max(1, innerHeight - 62)]));
+    if (moved) localSet(narrow.matches ? 'mobileBallPos' : 'ballPos', JSON.stringify([(ball.x - 4) / Math.max(1, innerWidth - 62), (ball.y - 4) / Math.max(1, innerHeight - ball.el.offsetHeight - 8)]));
   });
   ball.el.addEventListener('click', () => {
     if (moved) { moved = false; return; }
-    ball.pop.hidden = !ball.pop.hidden;
-    if (!ball.pop.hidden) { drawBallPop(); ballPing(); ballLoad(); ballQuota('open'); if (codexAcc.ballOpen) loadCodexAccounts(); }
+    showBallPop(ball.pop.hidden);
   });
-  document.addEventListener('pointerdown', e => { if (!e.target.closest('#ball, #ball-pop')) ball.pop.hidden = true; });
+  $('#ball-close').addEventListener('click', () => { showBallPop(false); ball.el.focus({ preventScroll: true }); });
+  document.addEventListener('pointerdown', e => { if (!ball.pop.hidden && !e.target.closest('#ball, #ball-pop')) showBallPop(false); });
   ball.pop.addEventListener('click', e => {
     if (e.target.closest('[data-refresh]')) return ballQuota('manual');
     if (e.target.closest('[data-cx-toggle]')) {
@@ -3968,15 +4070,15 @@ function ballHome() {
     if (e.target.closest('[data-cx-confirm-stop]') && codexAcc.pendingStop) return switchCodexAccount(codexAcc.pendingStop.id, true);
     if (e.target.closest('[data-cx-cancel-stop]')) { codexAcc.pendingStop = null; drawBallPop(); return; }
     if (e.target.closest('[data-cx-save-cur]')) return saveCurrentCodexAccount();
-    if (e.target.closest('[data-cx-manage]')) { ball.pop.hidden = true; openSettings('codex'); return; }
+    if (e.target.closest('[data-cx-manage]')) { showBallPop(false); openSettings('codex'); return; }
   });
-  addEventListener('keydown', e => { if (e.key === 'Escape') ball.pop.hidden = true; });
+  addEventListener('keydown', e => { if (e.key === 'Escape' && !ball.pop.hidden) showBallPop(false); });
   addEventListener('resize', ballHome);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) ballPing(); });
 }
 function setBall(on) {
   localSet('ball', on ? '1' : '0');
-  ball.el.hidden = !on; ball.pop.hidden = true; $('#set-ball').checked = on;
+  ball.el.hidden = !on; showBallPop(false); $('#set-ball').checked = on;
   clearInterval(ball.timer); clearTimeout(ball.fast);
   if (!on) return;
   ballHome(); ballPing(); ballLoad(); ballQuota();
